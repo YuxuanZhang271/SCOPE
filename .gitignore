@@ -1,0 +1,16 @@
+# Python caches and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local model checkpoints; keep source/configuration files trackable
+/models/*.pt
+/models/*.pth
+/models/*.ckpt
+/models/*.onnx
+/models/*.engine
+
+# Local OS metadata
+.DS_Store
