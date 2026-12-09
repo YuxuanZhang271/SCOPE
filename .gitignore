@@ -6,11 +6,15 @@ __pycache__/
 .ruff_cache/
 
 # Local model checkpoints; keep source/configuration files trackable
+/checkpoints/
 /models/*.pt
 /models/*.pth
 /models/*.ckpt
 /models/*.onnx
 /models/*.engine
+
+# Generated local visualization videos
+/visualize/
 
 # Local OS metadata
 .DS_Store

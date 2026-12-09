@@ -22,12 +22,13 @@ from .encoder import SharedMultiScaleCNNEncoder
 from .fusion import CrossTaskFeatureFusion, TemporalFeatureFusion
 from .memory import TemporalMemoryBank, TemporalState, warp_with_backward_flow
 from .motion import MotionPrediction, SharedFeatureMotionHead
+from ..phase_labels import NUM_PHASES
 
 
 @dataclass(frozen=True)
 class SCOPEModelConfig:
     num_classes: int
-    num_phases: int = 7
+    num_phases: int = NUM_PHASES
     stage_channels: Tuple[int, int, int, int] = (32, 64, 128, 192)
     fpn_channels: int = 96
     csp_repeats: int = 1

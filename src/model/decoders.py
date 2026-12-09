@@ -9,6 +9,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .encoder import ConvBNAct
+from ..phase_labels import NUM_PHASES
 
 
 class PyramidDecoder(nn.Module):
@@ -100,7 +101,7 @@ class PhaseRecognitionHead(nn.Module):
     """Low-cost clip-state classifier over pooled P5 and memory features."""
 
     def __init__(
-        self, channels: int, num_phases: int = 7, hidden_channels: int = 128
+        self, channels: int, num_phases: int = NUM_PHASES, hidden_channels: int = 128
     ) -> None:
         super().__init__()
         self.classifier = nn.Sequential(

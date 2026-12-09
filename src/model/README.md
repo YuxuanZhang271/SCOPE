@@ -25,19 +25,23 @@ For input `image: [B, 3, H, W]`, with `H` and `W` preferably divisible by 32:
 - `p3`: `[B, F, H/8, W/8]`
 - `p4`: `[B, F, H/16, W/16]`
 - `p5`: `[B, F, H/32, W/32]`
-- `semseg_logits`: `[B, N_cls, H, W]`
+- `semseg_logits`: `[B, 28, H, W]`; background is ID 0 and surgical labels are
+  IDs 1–27 according to `src/semantic_labels.py`.
 - `depth`: `[B, 1, H, W]`
 - `flow_backward_pixels`: `[B, 2, H, W]`; the low-resolution version is also
   returned. The flow points from each current-frame location to the previous
   feature location used to sample/align it.
-- `phase_logits`: `[B, N_phases]` (default `N_phases=7`)
+- `phase_logits`: `[B, N_phases]` (default: transition plus seven surgical phases)
 
 The streaming caller owns a `TemporalState` per camera/video stream:
 
 ```python
 from src.model import SCOPEModelConfig, SCOPEPerceptionModel
+from src.semantic_labels import NUM_SEMANTIC_CLASSES
 
-model = SCOPEPerceptionModel(SCOPEModelConfig(num_classes=NUM_CLASSES))
+model = SCOPEPerceptionModel(
+    SCOPEModelConfig(num_classes=NUM_SEMANTIC_CLASSES)
+)
 state = None
 predictions, state = model(frame, state)
 ```
@@ -45,9 +49,9 @@ predictions, state = model(frame, state)
 For training, call `forward_clip` with `[B, T, 3, H, W]`; `detach_every`
 controls truncated back-propagation through time. Semantic targets passed to
 `semantic_loss` must already be remapped to contiguous zero-based IDs
-`0..N_cls-1`. The local dataset class mapping needs to be canonicalized before
-training. One-second PGT should be confidence-weighted and does not replace
-native-rate video pairs for temporal learning.
+`0..N_cls-1` using `src/semantic_labels.py`.
+Missing label files remain unlabeled, while intentionally empty label files
+produce background targets.
 
 The included CNN is a compact training baseline, not a drop-in loader for a
 YOLO26 checkpoint. A pretrained YOLO feature adapter or teacher distillation

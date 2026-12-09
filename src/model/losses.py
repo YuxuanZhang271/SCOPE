@@ -19,6 +19,7 @@ def semantic_loss(
     pixel_weight: Optional[Tensor] = None,
     ignore_index: int = 255,
     dice_weight: float = 0.5,
+    log_variance: Optional[Tensor] = None,
 ) -> Tensor:
     """Weighted cross-entropy plus soft Dice loss.
 
@@ -45,6 +46,18 @@ def semantic_loss(
         weights = weights * pixel_weight.to(dtype=logits.dtype).clamp_min(0.0)
 
     ce = F.cross_entropy(logits, safe_target, reduction="none")
+    if log_variance is not None:
+        if log_variance.shape[0] != logits.shape[0]:
+            raise ValueError("log_variance and logits batch sizes must match.")
+        if log_variance.shape[-2:] != logits.shape[-2:]:
+            log_variance = F.interpolate(
+                log_variance,
+                size=logits.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+        log_variance = log_variance.clamp(-8.0, 8.0)
+        ce = torch.exp(-log_variance[:, 0]) * ce + 0.5 * log_variance[:, 0]
     ce_loss = (ce * weights).sum() / weights.sum().clamp_min(1.0)
 
     probabilities = logits.softmax(dim=1)
@@ -96,6 +109,92 @@ def masked_smooth_l1(
         error = torch.exp(-log_variance) * error + 0.5 * log_variance
 
     return (error * mask).sum() / mask.sum().clamp_min(1.0)
+
+
+def relative_depth_loss(
+    prediction: Tensor,
+    target: Tensor,
+    valid_mask: Tensor,
+    log_variance: Optional[Tensor] = None,
+    beta: float = 0.1,
+    epsilon: float = 1e-6,
+) -> Tensor:
+    """Robust log-ratio loss for positive, dimensionless relative-depth maps."""
+
+    if prediction.shape != target.shape:
+        raise ValueError("prediction and target depth shapes must match.")
+    if prediction.ndim != 4 or prediction.shape[1] != 1:
+        raise ValueError("depth tensors must have shape [B,1,H,W].")
+    if valid_mask.ndim != 4 or valid_mask.shape[0] != prediction.shape[0]:
+        raise ValueError("valid_mask must have shape [B,1,H,W].")
+
+    prediction_log = prediction.clamp_min(epsilon).log()
+    target_log = target.clamp_min(epsilon).log()
+    error = F.smooth_l1_loss(
+        prediction_log, target_log, reduction="none", beta=beta
+    )
+    mask = valid_mask.to(dtype=error.dtype)
+    if mask.shape[-2:] != error.shape[-2:]:
+        mask = F.interpolate(mask, size=error.shape[-2:], mode="nearest")
+    mask = mask.expand_as(error)
+
+    if log_variance is not None:
+        if log_variance.shape[0] != prediction.shape[0]:
+            raise ValueError("log_variance and prediction batch sizes must match.")
+        if log_variance.shape[-2:] != error.shape[-2:]:
+            log_variance = F.interpolate(
+                log_variance, size=error.shape[-2:], mode="bilinear",
+                align_corners=False,
+            )
+        log_variance = log_variance.clamp(-8.0, 8.0)
+        error = torch.exp(-log_variance) * error + 0.5 * log_variance
+
+    return (error * mask).sum() / mask.sum().clamp_min(1.0)
+
+
+def phase_classification_loss(
+    logits: Tensor,
+    target: Tensor,
+    ignore_index: int = 255,
+) -> Tensor:
+    """Cross-entropy for hard phase IDs, including phase 0 transition labels."""
+
+    if logits.ndim != 2 or target.ndim != 1:
+        raise ValueError("logits must be [N, N_phases] and target [N].")
+    if logits.shape[0] != target.shape[0]:
+        raise ValueError("phase logits and target lengths must match.")
+    valid = target != ignore_index
+    if not bool(valid.any()):
+        return logits.new_zeros(())
+    valid_target = target[valid]
+    if int(valid_target.min()) < 0 or int(valid_target.max()) >= logits.shape[1]:
+        raise ValueError("Phase targets must be zero-based IDs within the logits.")
+    return F.cross_entropy(logits[valid], valid_target)
+
+
+def visibility_loss(
+    logits: Tensor,
+    target: Tensor,
+    pair_valid: Tensor,
+) -> Tensor:
+    """BCE visibility supervision, masked for the first frame of each clip."""
+
+    if logits.shape != target.shape or logits.ndim != 4 or logits.shape[1] != 1:
+        raise ValueError("visibility logits and target must both be [B,1,H,W].")
+    if pair_valid.shape[0] != logits.shape[0]:
+        raise ValueError("pair_valid and visibility batch sizes must match.")
+    error = F.binary_cross_entropy_with_logits(
+        logits, target.to(dtype=logits.dtype), reduction="none"
+    )
+    weight = pair_valid.to(device=logits.device, dtype=logits.dtype)
+    if weight.ndim == 1:
+        weight = weight.view(-1, 1, 1, 1)
+    if weight.ndim != 4:
+        raise ValueError("pair_valid must be [B] or [B,1,H,W].")
+    if weight.shape[-2:] not in ((1, 1), logits.shape[-2:]):
+        weight = F.interpolate(weight, size=logits.shape[-2:], mode="nearest")
+    weight = weight.expand_as(error)
+    return (error * weight).sum() / weight.sum().clamp_min(1.0)
 
 
 def temporal_kl_loss(
