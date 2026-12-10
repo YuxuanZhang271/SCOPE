@@ -12,6 +12,7 @@ import cv2
 import h5py
 import numpy as np
 
+from src.dataset_cases import validate_case_selection
 from src.phase_labels import NUM_PHASES, PHASE_NAMES, TRANSITION_PHASE_ID
 from src.preprocess.common import (
     DEFAULT_DATASET_ROOT,
@@ -248,6 +249,9 @@ class CaseFrameStream:
         self.dataset_root = Path(dataset_root)
         self.video_root = Path(video_root)
         self.case_name = case_name
+        validate_case_selection(
+            self.dataset_root, [case_name], operation="data stream"
+        )
         self.case_dir = self.dataset_root / case_name
         self.video_path = self.video_root / f"{case_name}.mp4"
         self.size = size

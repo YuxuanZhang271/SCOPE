@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from src.data import CaseFrameStream
+from src.dataset_cases import validate_case_selection
 from src.engine import (
     DEFAULT_LOSS_WEIGHTS,
     compute_multitask_losses,
@@ -85,6 +86,7 @@ def evaluate_cases(
 ) -> dict:
     if not cases:
         raise ValueError("At least one evaluation case is required.")
+    validate_case_selection(dataset_root, cases, operation="evaluation")
     if depth_scale <= 0:
         raise ValueError("depth_scale must be positive.")
     weights = dict(DEFAULT_LOSS_WEIGHTS)

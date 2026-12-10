@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from src.data import CaseFrameStream
+from src.dataset_cases import validate_case_selection
 from src.engine import (
     compute_multitask_losses,
     estimate_depth_scale,
@@ -374,6 +375,11 @@ def main(argv: list[str] | None = None) -> int:
         val_cases = parse_case_list(args.val_cases) if args.val_cases else []
         test_cases = parse_case_list(args.test_cases) if args.test_cases else []
         validate_case_split(train_cases, val_cases, test_cases)
+        validate_case_selection(
+            args.dataset_root,
+            train_cases + val_cases + test_cases,
+            operation="training split",
+        )
     except ValueError as error:
         raise SystemExit(str(error)) from error
 

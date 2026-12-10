@@ -107,6 +107,13 @@ The current label loader weights every present polygon file equally; manual
 versus SAM-2 pseudo-label provenance still needs to be audited before
 interpreting semseg validation as human-ground-truth performance.
 
+`Gastro28_scope/case_exclusions.json` records cases excluded from multimodal
+training and evaluation. The 50 FPS cases with incomplete 30 Hz flow PGT are
+listed there; their existing images, labels, masks, and other targets are
+preserved. Training/evaluation and direct `CaseFrameStream` use reject an
+explicitly selected excluded case. Preprocessing commands remain able to access
+those files so the missing flow targets can be regenerated later.
+
 The source videos include 30 FPS 3840×2160 and 50 FPS 1920×1080 footage.
 The stored JPGs in `images/` are sampled at 1 Hz; semseg masks exist only for a
 subset of those images. Depth and phase targets use the stored 1 Hz images.
