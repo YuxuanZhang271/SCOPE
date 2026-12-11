@@ -12,6 +12,10 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from .memory import warp_with_backward_flow
+
+LOG_VARIANCE_LIMIT = 3.0
+
 
 def semantic_loss(
     logits: Tensor,
@@ -56,7 +60,7 @@ def semantic_loss(
                 mode="bilinear",
                 align_corners=False,
             )
-        log_variance = log_variance.clamp(-8.0, 8.0)
+        log_variance = log_variance.clamp(-LOG_VARIANCE_LIMIT, LOG_VARIANCE_LIMIT)
         ce = torch.exp(-log_variance[:, 0]) * ce + 0.5 * log_variance[:, 0]
     ce_loss = (ce * weights).sum() / weights.sum().clamp_min(1.0)
 
@@ -105,7 +109,7 @@ def masked_smooth_l1(
             log_variance = F.interpolate(
                 log_variance, size=error.shape[-2:], mode="bilinear", align_corners=False
             )
-        log_variance = log_variance.clamp(-8.0, 8.0)
+        log_variance = log_variance.clamp(-LOG_VARIANCE_LIMIT, LOG_VARIANCE_LIMIT)
         error = torch.exp(-log_variance) * error + 0.5 * log_variance
 
     return (error * mask).sum() / mask.sum().clamp_min(1.0)
@@ -146,7 +150,7 @@ def relative_depth_loss(
                 log_variance, size=error.shape[-2:], mode="bilinear",
                 align_corners=False,
             )
-        log_variance = log_variance.clamp(-8.0, 8.0)
+        log_variance = log_variance.clamp(-LOG_VARIANCE_LIMIT, LOG_VARIANCE_LIMIT)
         error = torch.exp(-log_variance) * error + 0.5 * log_variance
 
     return (error * mask).sum() / mask.sum().clamp_min(1.0)
@@ -156,6 +160,8 @@ def phase_classification_loss(
     logits: Tensor,
     target: Tensor,
     ignore_index: int = 255,
+    sample_weight: Optional[Tensor] = None,
+    class_weight: Optional[Tensor] = None,
 ) -> Tensor:
     """Cross-entropy for hard phase IDs, including phase 0 transition labels."""
 
@@ -169,7 +175,26 @@ def phase_classification_loss(
     valid_target = target[valid]
     if int(valid_target.min()) < 0 or int(valid_target.max()) >= logits.shape[1]:
         raise ValueError("Phase targets must be zero-based IDs within the logits.")
-    return F.cross_entropy(logits[valid], valid_target)
+    if class_weight is not None:
+        if class_weight.ndim != 1 or class_weight.numel() != logits.shape[1]:
+            raise ValueError("class_weight must contain one value per phase.")
+        class_weight = class_weight.to(device=logits.device, dtype=logits.dtype)
+        if bool((class_weight < 0).any()):
+            raise ValueError("class_weight values must be nonnegative.")
+    per_sample = F.cross_entropy(
+        logits[valid],
+        valid_target,
+        weight=class_weight,
+        reduction="none",
+    )
+    if sample_weight is None:
+        return per_sample.mean()
+    if sample_weight.shape != target.shape:
+        raise ValueError("sample_weight must have the same shape as target.")
+    weight = sample_weight[valid].to(
+        device=per_sample.device, dtype=per_sample.dtype
+    ).clamp_min(0.0)
+    return (per_sample * weight).sum() / valid.sum().clamp_min(1.0)
 
 
 def visibility_loss(
@@ -226,3 +251,212 @@ def temporal_kl_loss(
         weight = weight * confidence.to(dtype=per_pixel.dtype).clamp(0.0, 1.0)
 
     return (per_pixel * weight).sum() / weight.sum().clamp_min(1.0)
+
+
+def _flow_pixels_to_grid_cells(
+    flow_pixels: Tensor, image_size: tuple[int, int], grid_size: tuple[int, int]
+) -> Tensor:
+    flow_cells = flow_pixels.clone()
+    flow_cells[:, 0] /= float(image_size[1]) / float(grid_size[1])
+    flow_cells[:, 1] /= float(image_size[0]) / float(grid_size[0])
+    return flow_cells
+
+
+def temporal_semantic_consistency_loss(
+    logits: Tensor,
+    backward_flow_pixels: Tensor,
+    visibility: Tensor,
+    confidence: Tensor,
+    pair_valid: Tensor,
+    *,
+    temperature: float = 1.0,
+    epsilon: float = 1e-6,
+) -> Tensor:
+    """Flow-warped semantic KL consistency on the supervised P3 grid.
+
+    The backward field points from the current frame to the previous frame and
+    is expressed in input-pixel units. Previous probabilities are a detached
+    teacher; visibility, confidence, and pair validity mask unreliable pairs.
+    """
+
+    if logits.ndim != 5:
+        raise ValueError("logits must have shape [B,T,C,H,W].")
+    if backward_flow_pixels.ndim != 5 or backward_flow_pixels.shape[2] != 2:
+        raise ValueError("backward_flow_pixels must have shape [B,T,2,h,w].")
+    if visibility.shape != confidence.shape or visibility.ndim != 5:
+        raise ValueError("visibility and confidence must have matching [B,T,1,h,w] shapes.")
+    batch, time, classes, height, width = logits.shape
+    flow_grid = backward_flow_pixels.shape[-2:]
+    if (
+        backward_flow_pixels.shape[:2] != (batch, time)
+        or visibility.shape[:2] != (batch, time)
+        or visibility.shape[2] != 1
+        or visibility.shape[-2:] != flow_grid
+    ):
+        raise ValueError("Temporal semantic inputs have inconsistent dimensions.")
+    if pair_valid.shape != (batch, time):
+        raise ValueError("pair_valid must have shape [B,T].")
+    if temperature <= 0:
+        raise ValueError("temperature must be positive.")
+    if time < 2:
+        return logits.new_zeros(())
+
+    logits = logits.float()
+    backward_flow_pixels = backward_flow_pixels.float()
+    visibility = visibility.float()
+    confidence = confidence.float()
+    pair_valid = pair_valid.float()
+    low_logits = F.interpolate(
+        logits.reshape(batch * time, classes, height, width),
+        size=flow_grid,
+        mode="bilinear",
+        align_corners=False,
+    ).reshape(batch, time, classes, *flow_grid)
+    losses = []
+    weights = []
+    for frame_index in range(1, time):
+        flow_cells = _flow_pixels_to_grid_cells(
+            backward_flow_pixels[:, frame_index],
+            (height, width),
+            flow_grid,
+        )
+        teacher = low_logits[:, frame_index - 1].detach().div(temperature).softmax(1)
+        teacher = warp_with_backward_flow(teacher, flow_cells)
+        teacher = teacher.clamp_min(epsilon)
+        teacher = teacher / teacher.sum(dim=1, keepdim=True).clamp_min(epsilon)
+        student_log = F.log_softmax(
+            low_logits[:, frame_index] / temperature, dim=1
+        )
+        per_pixel = (
+            teacher * (teacher.log() - student_log)
+        ).sum(dim=1, keepdim=True) * (temperature ** 2)
+        weight = (
+            visibility[:, frame_index].to(dtype=per_pixel.dtype)
+            * confidence[:, frame_index].to(dtype=per_pixel.dtype).clamp(0, 1)
+            * pair_valid[:, frame_index].view(batch, 1, 1, 1).to(
+                dtype=per_pixel.dtype
+            )
+            * teacher.max(dim=1, keepdim=True).values.detach()
+        )
+        losses.append(per_pixel)
+        weights.append(weight)
+
+    numerator = sum((loss * weight).sum() for loss, weight in zip(losses, weights))
+    denominator = sum(weight.sum() for weight in weights).clamp_min(1.0)
+    return numerator / denominator
+
+
+def temporal_depth_consistency_loss(
+    depth: Tensor,
+    backward_flow_pixels: Tensor,
+    visibility: Tensor,
+    confidence: Tensor,
+    pair_valid: Tensor,
+    *,
+    beta: float = 0.1,
+    epsilon: float = 1e-6,
+) -> Tensor:
+    """Robust log-depth consistency after backward-flow alignment."""
+
+    if depth.ndim != 5 or depth.shape[2] != 1:
+        raise ValueError("depth must have shape [B,T,1,H,W].")
+    batch, time, _, height, width = depth.shape
+    flow_grid = backward_flow_pixels.shape[-2:]
+    if (
+        backward_flow_pixels.shape[:3] != (batch, time, 2)
+        or visibility.shape != confidence.shape
+        or visibility.shape != (batch, time, 1, *flow_grid)
+        or pair_valid.shape != (batch, time)
+    ):
+        raise ValueError("Temporal depth inputs have inconsistent dimensions.")
+    if time < 2:
+        return depth.new_zeros(())
+
+    depth = depth.float()
+    backward_flow_pixels = backward_flow_pixels.float()
+    visibility = visibility.float()
+    confidence = confidence.float()
+    pair_valid = pair_valid.float()
+    low_depth = F.interpolate(
+        depth.reshape(batch * time, 1, height, width),
+        size=flow_grid,
+        mode="bilinear",
+        align_corners=False,
+    ).reshape(batch, time, 1, *flow_grid)
+    losses = []
+    weights = []
+    for frame_index in range(1, time):
+        flow_cells = _flow_pixels_to_grid_cells(
+            backward_flow_pixels[:, frame_index],
+            (height, width),
+            flow_grid,
+        )
+        previous_log = low_depth[:, frame_index - 1].clamp_min(epsilon).log().detach()
+        warped_previous_log = warp_with_backward_flow(previous_log, flow_cells)
+        current_log = low_depth[:, frame_index].clamp_min(epsilon).log()
+        error = F.smooth_l1_loss(
+            current_log,
+            warped_previous_log,
+            reduction="none",
+            beta=beta,
+        )
+        weight = (
+            visibility[:, frame_index].to(dtype=error.dtype)
+            * confidence[:, frame_index].to(dtype=error.dtype).clamp(0, 1)
+            * pair_valid[:, frame_index].view(batch, 1, 1, 1).to(dtype=error.dtype)
+        )
+        losses.append(error)
+        weights.append(weight)
+
+    numerator = sum((loss * weight).sum() for loss, weight in zip(losses, weights))
+    denominator = sum(weight.sum() for weight in weights).clamp_min(1.0)
+    return numerator / denominator
+
+
+def temporal_phase_consistency_loss(
+    logits: Tensor,
+    target: Tensor,
+    phase_annotated: Optional[Tensor] = None,
+    *,
+    ignore_index: int = 255,
+    unannotated_transition_weight: float = 0.25,
+    temperature: float = 1.0,
+) -> Tensor:
+    """Causal adjacent-frame phase KL, applied only within stable labels."""
+
+    if logits.ndim != 3 or target.ndim != 2:
+        raise ValueError("logits and target must have shapes [B,T,C] and [B,T].")
+    if logits.shape[:2] != target.shape:
+        raise ValueError("Phase logits and targets must share B,T dimensions.")
+    if phase_annotated is not None and phase_annotated.shape != target.shape:
+        raise ValueError("phase_annotated must have shape [B,T].")
+    if not 0.0 <= unannotated_transition_weight <= 1.0:
+        raise ValueError("unannotated_transition_weight must be in [0,1].")
+    if temperature <= 0:
+        raise ValueError("temperature must be positive.")
+    if target.shape[1] < 2:
+        return logits.new_zeros(())
+
+    logits = logits.float()
+    previous_target = target[:, :-1]
+    current_target = target[:, 1:]
+    stable = (
+        (previous_target == current_target)
+        & (previous_target != ignore_index)
+    )
+    weight = stable.to(dtype=logits.dtype)
+    if phase_annotated is not None:
+        both_annotated = phase_annotated[:, :-1].bool() & phase_annotated[:, 1:].bool()
+        inferred_transition = (current_target == 0) & ~both_annotated
+        weight = weight * torch.where(
+            inferred_transition,
+            weight.new_full((), unannotated_transition_weight),
+            weight.new_ones(()),
+        )
+
+    teacher = F.softmax(logits[:, :-1].detach() / temperature, dim=-1)
+    student_log = F.log_softmax(logits[:, 1:] / temperature, dim=-1)
+    per_pair = (
+        teacher * (teacher.clamp_min(1e-6).log() - student_log)
+    ).sum(dim=-1) * (temperature ** 2)
+    return (per_pair * weight).sum() / stable.sum().clamp_min(1.0)

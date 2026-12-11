@@ -40,6 +40,9 @@
 - Polygon-label provenance (manual versus SAM-2 pseudo-label) is not encoded
   per file yet. The initial loader treats present labels equally; do not report
   these metrics as human-verified until provenance/weights are established.
+- `case_exclusions.json` records incomplete flow PGT, not unusable semantic,
+  depth, or phase data. Partial-flow mode may use those other targets, but a
+  missing flow pair must be masked from both flow and visibility objectives.
 - Convert BGR video frames to RGB float32 in `[0,1]` after the shared 512×512
   transform. Keep preprocessing identical in data, train, evaluate, and infer.
 - Depth targets are raw relative-depth predictions, not metric ground truth.
@@ -59,9 +62,12 @@
   HDF5 file while a writer is open; validate it after the writer closes.
 - Before bulk data work, check output paths, case coverage, free space, and
   active processes. Keep generated files and source annotations distinct.
-- Split train/validation/test by case, never by frame. The pilot split is
-  train `S01,S02,S03,S04,S06,S08`, validation `S07`, test `S05`; revise only
-  after checking class and phase support.
+- Split train/validation/test by case, never by frame. The canonical full-data
+  split is `splits/gastro28_case_split_v1.json` (20 train / 4 validation /
+  4 test), with matching plain-text lists. It includes partial-flow cases for
+  non-flow supervision; missing flow pairs must remain masked.
+- The default trainer uses `src/model_simplified`; use `torchrun` for DDP. The
+  batch-size argument is global across ranks.
 - Train/evaluate readers open HDF5 targets. Start them only after all relevant
   PGT writers have closed their files.
 - Run the focused suite with:

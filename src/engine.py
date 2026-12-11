@@ -4,20 +4,29 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import h5py
 import numpy as np
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from torch.nn import functional as F
+from torch.utils.data import IterableDataset, get_worker_info
 
+from src.data import CaseFrameStream
 from src.model import SCOPEModelConfig, SCOPEPerceptionModel
+from src.model_simplified import (
+    SCOPEModelConfig as SimplifiedSCOPEModelConfig,
+    SCOPEPerceptionModel as SimplifiedSCOPEPerceptionModel,
+)
 from src.model.losses import (
     masked_smooth_l1,
     phase_classification_loss,
     relative_depth_loss,
     semantic_loss,
+    temporal_depth_consistency_loss,
+    temporal_phase_consistency_loss,
+    temporal_semantic_consistency_loss,
     visibility_loss,
 )
 from src.phase_labels import NUM_PHASES, PHASE_NAMES
@@ -34,6 +43,9 @@ DEFAULT_LOSS_WEIGHTS = {
     "flow": 1.0,
     "visibility": 0.1,
     "phase": 0.5,
+    "temporal_semseg": 0.0,
+    "temporal_depth": 0.0,
+    "temporal_phase": 0.0,
 }
 
 
@@ -155,6 +167,101 @@ def estimate_depth_scale(
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError(f"Invalid estimated depth scale: {scale}")
     return scale
+
+
+def estimate_phase_class_weights(
+    dataset_root: Path,
+    cases: Sequence[str],
+    *,
+    power: float = 0.5,
+    max_weight: float = 4.0,
+) -> list[float]:
+    """Estimate capped inverse-frequency weights from training-case phase PGT."""
+
+    if not cases:
+        raise ValueError("At least one training case is required for phase weights.")
+    if power < 0 or max_weight <= 0:
+        raise ValueError("power must be nonnegative and max_weight positive.")
+
+    counts = np.zeros(NUM_PHASES, dtype=np.float64)
+    for case_name in cases:
+        path = Path(dataset_root) / case_name / "temporal" / "phase_gt_v1.h5"
+        try:
+            with h5py.File(path, "r") as stream:
+                chunks = stream.get("chunks")
+                complete = (
+                    [
+                        chunks[name]
+                        for name in sorted(chunks)
+                        if bool(chunks[name].attrs.get("complete", False))
+                    ]
+                    if chunks is not None
+                    else []
+                )
+                if complete:
+                    for group in complete:
+                        phase_ids = np.asarray(
+                            group["phase_id"][()], dtype=np.int64
+                        )
+                        if np.any(
+                            (phase_ids < 0) | (phase_ids >= NUM_PHASES)
+                        ):
+                            raise ValueError(
+                                f"Invalid phase ID in {path}."
+                            )
+                        counts += np.bincount(
+                            phase_ids,
+                            minlength=NUM_PHASES,
+                        )[:NUM_PHASES]
+                else:
+                    raw = stream.attrs.get("config_json", "{}")
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8")
+                    config = json.loads(str(raw))
+                    intervals = config.get("phase_intervals", [])
+                    covered_frames = np.zeros(NUM_PHASES, dtype=np.float64)
+                    for interval in intervals:
+                        phase_id = int(interval["phase_id"])
+                        start = int(interval["start_frame"])
+                        end = int(interval["end_frame"])
+                        if not 0 <= phase_id < NUM_PHASES or end < start:
+                            raise ValueError(f"Invalid phase interval in {path}.")
+                        covered_frames[phase_id] += end - start + 1
+                    source_fps = float(config.get("source_fps", 0.0))
+                    target_fps = float(config.get("target_fps", 1.0))
+                    image_count = int(config.get("image_count", 0))
+                    total_source_frames = (
+                        round(image_count * source_fps / target_fps)
+                        if source_fps > 0 and target_fps > 0 and image_count > 0
+                        else int(max(
+                            (int(item["end_frame"]) for item in intervals),
+                            default=-1,
+                        ) + 1)
+                    )
+                    uncovered = max(
+                        0.0, total_source_frames - float(covered_frames.sum())
+                    )
+                    counts += covered_frames
+                    counts[0] += uncovered
+        except OSError as error:
+            raise RuntimeError(
+                f"Cannot read {path}; ensure its writer has closed it."
+            ) from error
+
+    present = counts > 0
+    if not present.any():
+        raise ValueError("No valid phase targets found in the training cases.")
+    weights = np.zeros(NUM_PHASES, dtype=np.float64)
+    present_count = int(present.sum())
+    weights[present] = (
+        counts.sum() / (present_count * counts[present])
+    ) ** float(power)
+    weights[present] = np.clip(weights[present], 1.0 / max_weight, max_weight)
+    weights[present] /= weights[present].mean()
+    # Classes absent from the training split receive no gradient examples, but
+    # retain unit weight for honest validation loss reporting.
+    weights[~present] = 1.0
+    return weights.astype(np.float32).tolist()
 
 
 def pack_clip(
@@ -284,6 +391,110 @@ def pack_clip_batch(
     return images, targets
 
 
+class CaseClipBatchDataset(IterableDataset):
+    """CPU-side case/clip reader with worker and DDP batch sharding."""
+
+    def __init__(
+        self,
+        case_order: Sequence[str],
+        case_steps: Mapping[str, int],
+        *,
+        dataset_root: Path,
+        video_root: Path,
+        size: int,
+        target_fps: int,
+        resize_mode: str,
+        clip_length: int,
+        batch_size: int,
+        max_frames: int | None,
+        start_sec: float,
+        allow_partial_flow: bool,
+        decode_threads: int,
+        global_batch_limit: int,
+        dropped_global_batches: set[int],
+        start_global_batch: int,
+        rank: int,
+        world_size: int,
+    ) -> None:
+        super().__init__()
+        self.case_order = list(case_order)
+        self.case_steps = dict(case_steps)
+        self.dataset_root = Path(dataset_root)
+        self.video_root = Path(video_root)
+        self.size = size
+        self.target_fps = target_fps
+        self.resize_mode = resize_mode
+        self.clip_length = clip_length
+        self.batch_size = batch_size
+        self.max_frames = max_frames
+        self.start_sec = start_sec
+        self.allow_partial_flow = allow_partial_flow
+        self.decode_threads = decode_threads
+        self.global_batch_limit = global_batch_limit
+        self.dropped_global_batches = set(dropped_global_batches)
+        self.start_global_batch = start_global_batch
+        self.rank = rank
+        self.world_size = world_size
+
+        if self.start_global_batch < 0:
+            raise ValueError("start_global_batch cannot be negative.")
+        self.case_offsets: dict[str, int] = {}
+        offset = 0
+        for case_name in self.case_order:
+            self.case_offsets[case_name] = offset
+            offset += self.case_steps[case_name]
+        self.total_global_batches = offset
+
+    def __iter__(self) -> Iterator[tuple[str, int, Tensor, dict[str, Tensor]]]:
+        worker = get_worker_info()
+        if worker is None:
+            worker_id = 0
+            worker_count = 1
+        else:
+            worker_id = worker.id
+            worker_count = worker.num_workers
+        worker_cases = self.case_order[worker_id::worker_count]
+
+        cpu = torch.device("cpu")
+        for case_name in worker_cases:
+            if self.case_offsets[case_name] >= self.global_batch_limit:
+                break
+            with CaseFrameStream(
+                self.dataset_root,
+                self.video_root,
+                case_name,
+                size=self.size,
+                target_fps=self.target_fps,
+                resize_mode=self.resize_mode,
+                decode_threads=self.decode_threads,
+                allow_partial_flow=self.allow_partial_flow,
+            ) as stream:
+                for case_batch_index, clips in enumerate(
+                    iter_case_clip_batches(
+                        stream,
+                        clip_length=self.clip_length,
+                        batch_size=self.batch_size,
+                        max_frames=self.max_frames,
+                        start_sec=self.start_sec,
+                    )
+                ):
+                    global_batch_index = (
+                        self.case_offsets[case_name] + case_batch_index
+                    )
+                    if global_batch_index >= self.global_batch_limit:
+                        break
+                    if global_batch_index < self.start_global_batch:
+                        continue
+                    if global_batch_index in self.dropped_global_batches:
+                        continue
+                    if global_batch_index % self.world_size != self.rank:
+                        continue
+                    images, targets = pack_clip_batch(
+                        clips, device=cpu, image_size=self.size
+                    )
+                    yield case_name, global_batch_index, images, targets
+
+
 def _flatten_clip_frames(value: Tensor, trailing_dimensions: int) -> Tensor:
     """Flatten optional batch/time axes while preserving the task dimensions."""
 
@@ -295,17 +506,68 @@ def _flatten_clip_frames(value: Tensor, trailing_dimensions: int) -> Tensor:
     return value.reshape(-1, *value.shape[-trailing_dimensions:])
 
 
+def _ensure_batch_time(value: Tensor, trailing_dimensions: int) -> Tensor:
+    """Return a clip tensor with explicit batch and time axes."""
+
+    if value.ndim == trailing_dimensions + 1:
+        return value.unsqueeze(0)
+    if value.ndim != trailing_dimensions + 2:
+        raise ValueError(
+            f"Expected {trailing_dimensions + 1} or {trailing_dimensions + 2} "
+            f"dimensions, received shape {tuple(value.shape)}."
+        )
+    return value
+
+
+def _ddp_task_scales(
+    local_counts: Mapping[str, Tensor], enabled: bool
+) -> dict[str, Tensor]:
+    """Scale masked-task means for DDP's rank-averaged gradient reduction."""
+
+    names = tuple(local_counts)
+    sample = next(iter(local_counts.values()))
+    if (
+        not enabled
+        or not torch.distributed.is_available()
+        or not torch.distributed.is_initialized()
+    ):
+        return {name: sample.new_ones(()) for name in names}
+
+    counts = torch.stack(
+        [local_counts[name].detach().to(dtype=torch.float32) for name in names]
+    )
+    global_counts = counts.clone()
+    torch.distributed.all_reduce(
+        global_counts, op=torch.distributed.ReduceOp.SUM
+    )
+    world_size = float(torch.distributed.get_world_size())
+    return {
+        name: torch.where(
+            global_counts[index] > 0,
+            counts[index] * world_size / global_counts[index].clamp_min(1.0),
+            counts[index].new_zeros(()),
+        )
+        for index, name in enumerate(names)
+    }
+
+
 def compute_multitask_losses(
     predictions: Mapping[str, Tensor],
     targets: Mapping[str, Tensor],
     *,
     depth_scale: float,
     loss_weights: Mapping[str, float] | None = None,
+    clip_start_has_previous: bool = False,
+    distributed_normalization: bool = False,
+    unannotated_transition_weight: float = 1.0,
+    phase_class_weights: Sequence[float] | Tensor | None = None,
 ) -> dict[str, Tensor]:
     """Compute the same partial-supervision objective in training and evaluation."""
 
     if depth_scale <= 0:
         raise ValueError("depth_scale must be positive.")
+    if not 0.0 <= unannotated_transition_weight <= 1.0:
+        raise ValueError("unannotated_transition_weight must be in [0,1].")
     weights = dict(DEFAULT_LOSS_WEIGHTS)
     if loss_weights is not None:
         unknown = set(loss_weights) - set(weights)
@@ -329,6 +591,9 @@ def compute_multitask_losses(
             ),
         )
     }
+    semseg_count = _flatten_clip_frames(
+        targets["semseg_weight"], trailing_dimensions=2
+    ).float().sum()
 
     depth_prediction = _flatten_clip_frames(
         predictions["depth"], trailing_dimensions=3
@@ -345,39 +610,189 @@ def compute_multitask_losses(
             predictions["depth_log_variance"], trailing_dimensions=3
         ),
     )
+    depth_count = _flatten_clip_frames(
+        targets["depth_valid"], trailing_dimensions=3
+    ).float().sum()
 
     flow_prediction = _flatten_clip_frames(
         predictions["flow_backward_pixels_lowres"], trailing_dimensions=3
     )
-    flow_target = _flatten_clip_frames(targets["flow"], trailing_dimensions=3)
-    flow_visibility = _flatten_clip_frames(
-        targets["flow_visibility"], trailing_dimensions=3
+    flow_target_sequence = _ensure_batch_time(targets["flow"], 3)
+    flow_visibility_sequence = _ensure_batch_time(targets["flow_visibility"], 3)
+    flow_confidence_sequence = _ensure_batch_time(targets["flow_confidence"], 3)
+    pair_valid_sequence = targets["flow_pair_valid"]
+    if pair_valid_sequence.ndim == 1:
+        pair_valid_sequence = pair_valid_sequence.unsqueeze(0)
+    if pair_valid_sequence.ndim != 2:
+        raise ValueError("flow_pair_valid must have shape [T] or [B,T].")
+    pair_valid_sequence = pair_valid_sequence.to(
+        device=flow_prediction.device, dtype=flow_prediction.dtype
+    ).clone()
+    if pair_valid_sequence.shape[1] and not clip_start_has_previous:
+        pair_valid_sequence[:, 0] = 0.0
+    flow_target = flow_target_sequence.reshape(
+        -1, *flow_target_sequence.shape[-3:]
     )
-    flow_confidence = _flatten_clip_frames(
-        targets["flow_confidence"], trailing_dimensions=3
+    flow_visibility = flow_visibility_sequence.reshape(
+        -1, *flow_visibility_sequence.shape[-3:]
     )
-    flow_weight = flow_visibility * flow_confidence
+    flow_confidence = flow_confidence_sequence.reshape(
+        -1, *flow_confidence_sequence.shape[-3:]
+    )
+    pair_valid = pair_valid_sequence.reshape(-1)
+    if pair_valid.numel() != flow_prediction.shape[0]:
+        raise ValueError(
+            "flow_pair_valid length must match the flattened clip-frame count."
+        )
+    pair_weight = pair_valid.view(-1, 1, 1, 1)
+    flow_weight = flow_visibility * flow_confidence * pair_weight
     losses["flow"] = masked_smooth_l1(
         flow_prediction,
         flow_target,
         flow_weight,
     )
+    flow_count = flow_weight.float().sum() * float(flow_prediction.shape[1])
     losses["visibility"] = visibility_loss(
         _flatten_clip_frames(
             predictions["flow_visibility_logits"], trailing_dimensions=3
         ),
         flow_visibility,
-        targets["flow_pair_valid"].reshape(-1),
+        pair_valid,
     )
-    phase_logits = predictions["phase_logits"].reshape(
-        -1, predictions["phase_logits"].shape[-1]
+    visibility_count = (
+        pair_valid.float().sum()
+        * float(
+            predictions["flow_visibility_logits"].shape[-2]
+            * predictions["flow_visibility_logits"].shape[-1]
+        )
+    )
+    phase_logits_sequence = predictions["phase_logits"]
+    if phase_logits_sequence.ndim == 2:
+        phase_logits_sequence = phase_logits_sequence.unsqueeze(1)
+    phase_logits = phase_logits_sequence.reshape(
+        -1, phase_logits_sequence.shape[-1]
+    )
+    phase_target_sequence = targets["phase_id"]
+    if phase_target_sequence.ndim == 1:
+        phase_target_sequence = phase_target_sequence.unsqueeze(0)
+    phase_target_sequence = phase_target_sequence.to(
+        device=phase_logits.device, dtype=torch.long
+    )
+    phase_annotation_sequence = targets["phase_annotated"]
+    if phase_annotation_sequence.ndim == 1:
+        phase_annotation_sequence = phase_annotation_sequence.unsqueeze(0)
+    phase_annotation_sequence = phase_annotation_sequence.to(
+        device=phase_logits.device, dtype=torch.bool
+    )
+    phase_target_flat = phase_target_sequence.reshape(-1)
+    phase_annotation_flat = phase_annotation_sequence.reshape(-1)
+    phase_sample_weight = torch.ones_like(phase_target_flat, dtype=phase_logits.dtype)
+    phase_sample_weight = torch.where(
+        (phase_target_flat == 0) & ~phase_annotation_flat,
+        phase_sample_weight.new_full((), unannotated_transition_weight),
+        phase_sample_weight,
     )
     losses["phase"] = phase_classification_loss(
-        phase_logits, targets["phase_id"].reshape(-1)
+        phase_logits,
+        phase_target_flat,
+        sample_weight=phase_sample_weight,
+        class_weight=(
+            None
+            if phase_class_weights is None
+            else torch.as_tensor(
+                phase_class_weights,
+                device=phase_logits.device,
+                dtype=phase_logits.dtype,
+            )
+        ),
     )
 
+    phase_count = (phase_target_flat != 255).float().sum()
+
+    predictions_sem_sequence = predictions["semseg_logits"]
+    predictions_depth_sequence = predictions["depth"]
+    if predictions_sem_sequence.ndim != 5:
+        predictions_sem_sequence = predictions_sem_sequence.unsqueeze(1)
+    if predictions_depth_sequence.ndim != 5:
+        predictions_depth_sequence = predictions_depth_sequence.unsqueeze(1)
+    temporal_pair_weight = (
+        flow_visibility_sequence
+        * flow_confidence_sequence
+        * pair_valid_sequence[:, :, None, None, None]
+    )
+    if temporal_pair_weight.shape[1] > 1:
+        temporal_spatial_count = temporal_pair_weight[:, 1:].float().sum()
+    else:
+        temporal_spatial_count = temporal_pair_weight.new_zeros((), dtype=torch.float32)
+    losses["temporal_semseg"] = (
+        temporal_semantic_consistency_loss(
+            predictions_sem_sequence,
+            flow_target_sequence,
+            flow_visibility_sequence,
+            flow_confidence_sequence,
+            pair_valid_sequence,
+        )
+        if weights["temporal_semseg"] > 0
+        else semseg_logits.new_zeros(())
+    )
+    losses["temporal_depth"] = (
+        temporal_depth_consistency_loss(
+            predictions_depth_sequence,
+            flow_target_sequence,
+            flow_visibility_sequence,
+            flow_confidence_sequence,
+            pair_valid_sequence,
+        )
+        if weights["temporal_depth"] > 0
+        else depth_prediction.new_zeros(())
+    )
+    losses["temporal_phase"] = (
+        temporal_phase_consistency_loss(
+            phase_logits_sequence,
+            phase_target_sequence,
+            phase_annotation_sequence,
+            unannotated_transition_weight=unannotated_transition_weight,
+        )
+        if weights["temporal_phase"] > 0
+        else phase_logits.new_zeros(())
+    )
+    phase_pairs = (
+        (phase_target_sequence[:, 1:] == phase_target_sequence[:, :-1])
+        & (phase_target_sequence[:, 1:] != 255)
+    )
+    if phase_pairs.numel():
+        phase_pair_weights = phase_pairs.to(dtype=phase_logits.dtype)
+        unannotated_gap_pair = (phase_target_sequence[:, 1:] == 0) & ~(
+            phase_annotation_sequence[:, 1:].bool()
+            & phase_annotation_sequence[:, :-1].bool()
+        )
+        phase_pair_weights = phase_pair_weights * torch.where(
+            unannotated_gap_pair,
+            phase_pair_weights.new_full((), unannotated_transition_weight),
+            phase_pair_weights.new_ones(()),
+        )
+        temporal_phase_count = phase_pairs.float().sum()
+    else:
+        temporal_phase_count = phase_logits.new_zeros((), dtype=torch.float32)
+
+    task_scales = _ddp_task_scales(
+        {
+            "semseg": semseg_count,
+            "depth": depth_count,
+            "flow": flow_count,
+            "visibility": visibility_count,
+            "phase": phase_count,
+            "temporal_semseg": temporal_spatial_count,
+            "temporal_depth": temporal_spatial_count,
+            "temporal_phase": temporal_phase_count,
+        },
+        distributed_normalization,
+    )
+    for name in DEFAULT_LOSS_WEIGHTS:
+        losses[name] = losses[name] * task_scales[name]
     losses["total"] = sum(
-        losses[name] * weights[name] for name in DEFAULT_LOSS_WEIGHTS
+        losses[name] * weights[name]
+        for name in DEFAULT_LOSS_WEIGHTS
     )
     return losses
 
@@ -400,7 +815,7 @@ def model_config_dict(config: SCOPEModelConfig) -> dict[str, Any]:
 def load_model_checkpoint(
     checkpoint_path: Path,
     device: torch.device,
-) -> tuple[SCOPEPerceptionModel, dict[str, Any]]:
+) -> tuple[nn.Module, dict[str, Any]]:
     checkpoint = torch.load(
         Path(checkpoint_path), map_location="cpu", weights_only=True
     )
@@ -421,7 +836,16 @@ def load_model_checkpoint(
     for name in ("stage_channels", "memory_token_grid"):
         if name in config_data:
             config_data[name] = tuple(config_data[name])
-    model = SCOPEPerceptionModel(SCOPEModelConfig(**config_data))
+    model_variant = checkpoint.get("model_variant", "original")
+    if model_variant == "original":
+        config_class = SCOPEModelConfig
+        model_class = SCOPEPerceptionModel
+    elif model_variant == "simplified":
+        config_class = SimplifiedSCOPEModelConfig
+        model_class = SimplifiedSCOPEPerceptionModel
+    else:
+        raise ValueError(f"Unknown checkpoint model_variant: {model_variant!r}")
+    model = model_class(config_class(**config_data))
     if model.config.num_classes != NUM_SEMANTIC_CLASSES:
         raise ValueError(
             f"Checkpoint has {model.config.num_classes} semantic outputs, but the "

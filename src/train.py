@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import random
 import time
 from fractions import Fraction
@@ -13,19 +14,26 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch import nn
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DataLoader
 
-from src.data import CaseFrameStream
-from src.dataset_cases import validate_case_selection
+from src.dataset_cases import load_case_split, validate_case_selection
 from src.engine import (
+    CaseClipBatchDataset,
     compute_multitask_losses,
     estimate_depth_scale,
-    iter_case_clip_batches,
+    estimate_phase_class_weights,
     model_config_dict,
-    pack_clip_batch,
     parse_case_list,
     validate_case_split,
 )
 from src.model import SCOPEModelConfig, SCOPEPerceptionModel
+from src.model_simplified import (
+    SCOPEModelConfig as SimplifiedSCOPEModelConfig,
+    SCOPEPerceptionModel as SimplifiedSCOPEPerceptionModel,
+)
 from src.phase_labels import NUM_PHASES, PHASE_NAMES
 from src.preprocess.common import (
     DEFAULT_DATASET_ROOT,
@@ -40,7 +48,17 @@ from src.semantic_labels import (
 )
 
 
-TRAIN_LOSS_NAMES = ("semseg", "depth", "flow", "visibility", "phase", "total")
+TRAIN_LOSS_NAMES = (
+    "semseg",
+    "depth",
+    "flow",
+    "visibility",
+    "phase",
+    "temporal_semseg",
+    "temporal_depth",
+    "temporal_phase",
+    "total",
+)
 TRAIN_CSV_FIELDS = [
     "epoch",
     "global_step",
@@ -61,6 +79,9 @@ VAL_METRIC_NAMES = (
     "flow",
     "visibility",
     "phase",
+    "temporal_semseg",
+    "temporal_depth",
+    "temporal_phase",
     "total",
     "semseg_miou_fg",
     "semseg_accuracy",
@@ -70,7 +91,18 @@ VAL_METRIC_NAMES = (
     "phase_macro_f1",
     "depth_abs_log_error",
     "flow_epe_px",
+    "flow_pairs_with_targets",
+    "flow_pairs_expected",
+    "flow_pair_coverage",
     "visibility_accuracy",
+    "semseg_supervised_clips",
+    "depth_supervised_clips",
+    "flow_supervised_clips",
+    "visibility_supervised_clips",
+    "phase_supervised_clips",
+    "temporal_semseg_supervised_clips",
+    "temporal_depth_supervised_clips",
+    "temporal_phase_supervised_clips",
     "frames",
     "phase_annotated_frames",
 )
@@ -95,12 +127,35 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset-root", type=Path, default=DEFAULT_DATASET_ROOT)
     parser.add_argument("--video-root", type=Path, default=DEFAULT_VIDEO_ROOT)
     parser.add_argument(
+        "--split-manifest",
+        type=Path,
+        default=Path(__file__).resolve().parents[1]
+        / "splits"
+        / "gastro28_case_split_v1.json",
+        help="Case-wise split manifest used when explicit case lists are omitted.",
+    )
+    parser.add_argument(
         "--train-cases",
-        default="S01,S02,S03,S04,S06,S08",
+        default=None,
         help="Comma-separated case IDs; split by case, never by frame.",
     )
-    parser.add_argument("--val-cases", default="S07")
-    parser.add_argument("--test-cases", default="S05")
+    parser.add_argument("--val-cases", default=None)
+    parser.add_argument("--test-cases", default=None)
+    parser.add_argument(
+        "--model-variant",
+        choices=("simplified", "original"),
+        default="simplified",
+        help="Model package used for a new run.",
+    )
+    parser.add_argument(
+        "--allow-partial-flow",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Keep cases with incomplete flow PGT for other supervised tasks; "
+            "missing flow pairs are masked."
+        ),
+    )
     parser.add_argument(
         "--epochs",
         type=int,
@@ -123,7 +178,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch-size",
         type=int,
         default=4,
-        help="Number of independent clips per optimizer step.",
+        help=(
+            "Global number of independent clips per optimizer step. With DDP it "
+            "must be divisible by the number of ranks."
+        ),
     )
     parser.add_argument(
         "--val-every-steps",
@@ -150,6 +208,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start time for periodic validation windows.",
     )
     parser.add_argument("--clip-length", type=int, default=8)
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=2,
+        help="CPU data-loader worker processes per training rank.",
+    )
+    parser.add_argument(
+        "--decode-threads",
+        type=int,
+        default=2,
+        help="FFmpeg threads per data-loader worker.",
+    )
     parser.add_argument("--start-sec", type=float, default=0.0)
     parser.add_argument(
         "--max-frames",
@@ -177,6 +247,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flow-weight", type=float, default=1.0)
     parser.add_argument("--visibility-weight", type=float, default=0.1)
     parser.add_argument("--phase-weight", type=float, default=0.5)
+    parser.add_argument("--temporal-semseg-weight", type=float, default=0.05)
+    parser.add_argument("--temporal-depth-weight", type=float, default=0.02)
+    parser.add_argument("--temporal-phase-weight", type=float, default=0.05)
+    parser.add_argument(
+        "--unannotated-transition-weight",
+        type=float,
+        default=0.25,
+        help="Weight for phase-0 frames inferred from uncovered annotation gaps.",
+    )
+    parser.add_argument(
+        "--phase-class-weight-power",
+        type=float,
+        default=0.5,
+        help="Power for capped inverse-frequency phase weights; 0 disables balancing.",
+    )
     parser.add_argument(
         "--run-name",
         default=None,
@@ -204,6 +289,90 @@ def _resolve_device(name: str) -> torch.device:
             )
         torch.cuda.set_device(index)
     return device
+
+
+class _ClipForward(nn.Module):
+    """Make clip-level model execution pass through DDP's forward wrapper."""
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, frames: torch.Tensor) -> dict[str, torch.Tensor]:
+        predictions, _ = self.model.forward_clip(
+            frames, detach_every=frames.shape[1]
+        )
+        return predictions
+
+
+def _distributed_context(device_name: str):
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    distributed = world_size > 1
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if distributed:
+        if not torch.cuda.is_available():
+            raise RuntimeError("DDP training requires CUDA in this trainer.")
+        if local_rank >= torch.cuda.device_count():
+            raise RuntimeError(
+                f"LOCAL_RANK={local_rank} but only {torch.cuda.device_count()} "
+                "CUDA device(s) are visible."
+            )
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl")
+        device = torch.device("cuda", local_rank)
+    else:
+        device = _resolve_device(device_name)
+    return distributed, rank, local_rank, world_size, device
+
+
+def _all_reduce_loss_window(
+    losses: dict[str, torch.Tensor],
+    local_clip_count: int,
+    *,
+    device: torch.device,
+    distributed: bool,
+) -> tuple[dict[str, float], int]:
+    names = (
+        "semseg",
+        "depth",
+        "flow",
+        "visibility",
+        "phase",
+        "temporal_semseg",
+        "temporal_depth",
+        "temporal_phase",
+        "total",
+    )
+    values = torch.tensor(
+        [
+            *(float(losses[name].detach().float().cpu()) * local_clip_count for name in names),
+            float(local_clip_count),
+        ],
+        dtype=torch.float64,
+        device=device,
+    )
+    if distributed:
+        dist.all_reduce(values, op=dist.ReduceOp.SUM)
+    clip_count = int(values[-1].item())
+    return {
+        name: float(values[index].item())
+        for index, name in enumerate(names)
+    }, clip_count
+
+
+def _ddp_dropped_batch_indices(
+    total_global_batches: int, world_size: int, epoch_index: int
+) -> set[int]:
+    """Rotate the few remainder batches so no rank gets an extra DDP step."""
+
+    remainder = total_global_batches % world_size
+    dropped = set()
+    for rank in range(remainder):
+        rank_batch_count = (total_global_batches - 1 - rank) // world_size + 1
+        occurrence = epoch_index % rank_batch_count
+        dropped.add(rank + occurrence * world_size)
+    return dropped
 
 
 def _atomic_save(checkpoint: dict, path: Path) -> None:
@@ -318,6 +487,63 @@ def _estimate_epoch_steps(
     )
 
 
+def _legacy_resume_global_batch(
+    resume_state: dict,
+    *,
+    case_order: list[str],
+    case_steps: dict[str, int],
+    global_batch_limit: int,
+    dropped_global_batches: set[int],
+    rank: int,
+    world_size: int,
+) -> int:
+    """Translate pre-worker checkpoint cursors to a global batch boundary."""
+
+    if "next_case_index" in resume_state or "next_batch_index" in resume_state:
+        if not {"next_case_index", "next_batch_index"} <= resume_state.keys():
+            raise ValueError("Legacy checkpoint has an incomplete case/batch cursor.")
+        case_index = int(resume_state["next_case_index"])
+        batch_index = int(resume_state["next_batch_index"])
+        if not 0 <= case_index <= len(case_order):
+            raise ValueError("Legacy checkpoint case cursor is out of range.")
+        if batch_index < 0:
+            raise ValueError("Legacy checkpoint batch cursor cannot be negative.")
+        global_batch = sum(
+            case_steps[case_name] for case_name in case_order[:case_index]
+        )
+        if case_index < len(case_order):
+            if batch_index >= case_steps[case_order[case_index]]:
+                raise ValueError("Legacy checkpoint batch cursor is out of range.")
+            global_batch += batch_index
+        elif batch_index != 0:
+            raise ValueError("Legacy checkpoint has a batch after its final case.")
+        if global_batch > global_batch_limit:
+            raise ValueError("Legacy checkpoint cursor exceeds this epoch's batch limit.")
+        return global_batch
+
+    if "distributed_local_steps" in resume_state:
+        local_steps = int(resume_state["distributed_local_steps"])
+        if local_steps < 0:
+            raise ValueError("Legacy distributed step cursor cannot be negative.")
+        if local_steps == 0:
+            return 0
+        seen_local_steps = 0
+        for global_batch in range(global_batch_limit):
+            if (
+                global_batch in dropped_global_batches
+                or global_batch % world_size != rank
+            ):
+                continue
+            seen_local_steps += 1
+            if seen_local_steps == local_steps:
+                return global_batch + 1
+        raise ValueError("Legacy distributed step cursor exceeds this epoch.")
+
+    raise ValueError(
+        "Partial checkpoint is missing a supported resumable data cursor."
+    )
+
+
 def update_early_stopping(
     current_loss: float,
     best_loss: float,
@@ -365,20 +591,64 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--max-frames must be positive when supplied.")
     if args.start_sec < 0:
         raise SystemExit("--start-sec cannot be negative.")
+    if args.num_workers < 0 or args.decode_threads <= 0:
+        raise SystemExit("--num-workers must be nonnegative and decode-threads positive.")
     if args.max_steps_per_epoch is not None and args.max_steps_per_epoch <= 0:
         raise SystemExit("--max-steps-per-epoch must be positive.")
     if args.learning_rate <= 0 or args.weight_decay < 0 or args.grad_clip <= 0:
         raise SystemExit("Invalid optimizer settings.")
+    if not 0.0 <= args.unannotated_transition_weight <= 1.0:
+        raise SystemExit("--unannotated-transition-weight must be in [0,1].")
+    if args.phase_class_weight_power < 0:
+        raise SystemExit("--phase-class-weight-power cannot be negative.")
+
+    distributed, rank, local_rank, world_size, device = _distributed_context(
+        args.device
+    )
+    is_main_process = rank == 0
+    if args.batch_size % world_size:
+        raise SystemExit("--batch-size must be divisible by the DDP world size.")
+    local_batch_size = args.batch_size // world_size
 
     try:
-        train_cases = parse_case_list(args.train_cases)
-        val_cases = parse_case_list(args.val_cases) if args.val_cases else []
-        test_cases = parse_case_list(args.test_cases) if args.test_cases else []
+        split = load_case_split(args.split_manifest)
+        train_cases = (
+            parse_case_list(args.train_cases)
+            if args.train_cases is not None
+            else split["train"]
+        )
+        val_cases = (
+            parse_case_list(args.val_cases)
+            if args.val_cases
+            else ([] if args.val_cases == "" else split["validation"])
+        )
+        test_cases = (
+            parse_case_list(args.test_cases)
+            if args.test_cases
+            else ([] if args.test_cases == "" else split["test"])
+        )
+        if (
+            args.train_cases is None
+            and args.val_cases is None
+            and args.test_cases is None
+        ):
+            available_cases = {
+                path.name
+                for path in args.dataset_root.iterdir()
+                if path.is_dir() and (path / "images").is_dir()
+            }
+            split_cases = set(train_cases) | set(val_cases) | set(test_cases)
+            if split_cases != available_cases:
+                raise ValueError(
+                    "The case split manifest does not exactly cover the "
+                    "dataset's case folders. Update the manifest explicitly."
+                )
         validate_case_split(train_cases, val_cases, test_cases)
         validate_case_selection(
             args.dataset_root,
             train_cases + val_cases + test_cases,
             operation="training split",
+            allow_partial_flow=args.allow_partial_flow,
         )
     except ValueError as error:
         raise SystemExit(str(error)) from error
@@ -388,14 +658,26 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"Case/images not found: {args.dataset_root / case_name}")
         if not (args.video_root / f"{case_name}.mp4").is_file():
             raise SystemExit(f"Video not found: {args.video_root / f'{case_name}.mp4'}")
-    write_or_validate_semantic_manifest(args.dataset_root)
+    if is_main_process:
+        write_or_validate_semantic_manifest(args.dataset_root)
+    if distributed:
+        dist.barrier()
 
-    device = _resolve_device(args.device)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     random.seed(args.seed)
-    model_config = SCOPEModelConfig(num_classes=NUM_SEMANTIC_CLASSES)
-    model = SCOPEPerceptionModel(model_config).to(device)
+    if args.model_variant == "simplified":
+        model_config_class = SimplifiedSCOPEModelConfig
+        model_class = SimplifiedSCOPEPerceptionModel
+    else:
+        model_config_class = SCOPEModelConfig
+        model_class = SCOPEPerceptionModel
+    model_config = model_config_class(num_classes=NUM_SEMANTIC_CLASSES)
+    model = model_class(model_config).to(device)
+    if distributed:
+        model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
+    if distributed:
+        torch.manual_seed(args.seed + rank)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.learning_rate,
@@ -404,6 +686,14 @@ def main(argv: list[str] | None = None) -> int:
     scaler = torch.amp.GradScaler(
         "cuda", enabled=args.amp and device.type == "cuda"
     )
+    train_forward: nn.Module = _ClipForward(model)
+    if distributed:
+        train_forward = DistributedDataParallel(
+            train_forward,
+            device_ids=[local_rank],
+            output_device=local_rank,
+            forward_sync_buffers=False,
+        )
     start_epoch = 0
     global_step = 0
     best_val_loss = float("inf")
@@ -413,6 +703,12 @@ def main(argv: list[str] | None = None) -> int:
     resume_checkpoint = None
     if args.resume is not None:
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        saved_model_variant = checkpoint.get("model_variant", "original")
+        if saved_model_variant != args.model_variant:
+            raise ValueError(
+                f"Resume checkpoint model_variant={saved_model_variant!r} "
+                f"does not match requested {args.model_variant!r}."
+            )
         if checkpoint.get("model_config") != model_config_dict(model_config):
             raise ValueError("Resume checkpoint model_config does not match this run.")
         if tuple(checkpoint.get("semantic_names", ())) != SEMANTIC_NAMES:
@@ -435,6 +731,10 @@ def main(argv: list[str] | None = None) -> int:
             checkpoint.get("run_elapsed_seconds", 0.0)
         )
         if not epoch_complete:
+            if int(checkpoint.get("world_size", 1)) != world_size:
+                raise ValueError(
+                    "World size cannot change when resuming a partial epoch."
+                )
             if int(checkpoint.get("batch_size", args.batch_size)) != args.batch_size:
                 raise ValueError(
                     "Batch size cannot change when resuming a partial epoch."
@@ -491,6 +791,11 @@ def main(argv: list[str] | None = None) -> int:
             "max_frames": args.max_frames,
             "max_steps_per_epoch": args.max_steps_per_epoch,
             "start_sec": args.start_sec,
+            "unannotated_transition_weight": args.unannotated_transition_weight,
+            "phase_class_weight_power": args.phase_class_weight_power,
+            "allow_partial_flow": args.allow_partial_flow,
+            "num_workers": args.num_workers,
+            "decode_threads": args.decode_threads,
         }
         for key, requested_value in resume_settings.items():
             saved_value = checkpoint.get(key)
@@ -512,29 +817,50 @@ def main(argv: list[str] | None = None) -> int:
     )
     if depth_scale <= 0:
         raise SystemExit("--depth-scale must be positive.")
+    if resume_checkpoint is not None and "phase_class_weights" in resume_checkpoint:
+        phase_class_weights = list(resume_checkpoint["phase_class_weights"])
+    else:
+        phase_class_weights = estimate_phase_class_weights(
+            args.dataset_root,
+            train_cases,
+            power=args.phase_class_weight_power,
+        )
     loss_weights = {
         "semseg": args.semseg_weight,
         "depth": args.depth_weight,
         "flow": args.flow_weight,
         "visibility": args.visibility_weight,
         "phase": args.phase_weight,
+        "temporal_semseg": args.temporal_semseg_weight,
+        "temporal_depth": args.temporal_depth_weight,
+        "temporal_phase": args.temporal_phase_weight,
     }
     if any(value < 0 for value in loss_weights.values()):
         raise SystemExit("Loss weights must be nonnegative.")
+    if resume_checkpoint is not None:
+        saved_loss_weights = resume_checkpoint.get("loss_weights")
+        if saved_loss_weights is not None and dict(saved_loss_weights) != loss_weights:
+            raise ValueError("Resume checkpoint loss weights do not match this run.")
 
     run_dir = Path(args.run_dir)
     if args.run_name:
         run_dir = run_dir / args.run_name
-    run_dir.mkdir(parents=True, exist_ok=True)
+    if is_main_process:
+        run_dir.mkdir(parents=True, exist_ok=True)
+    if distributed:
+        dist.barrier()
     if resume_state is not None:
-        _truncate_csv_after_step(
-            run_dir / "train_metrics.csv", global_step
-        )
-        _truncate_csv_after_step(
-            run_dir / "val_metrics.csv",
-            global_step,
-            drop_full_validation_at_step=True,
-        )
+        if is_main_process:
+            _truncate_csv_after_step(
+                run_dir / "train_metrics.csv", global_step
+            )
+            _truncate_csv_after_step(
+                run_dir / "val_metrics.csv",
+                global_step,
+                drop_full_validation_at_step=True,
+            )
+        if distributed:
+            dist.barrier()
     amp_enabled = args.amp and device.type == "cuda"
     from tqdm import tqdm
 
@@ -546,14 +872,28 @@ def main(argv: list[str] | None = None) -> int:
             start_sec=args.start_sec,
             max_frames=args.max_frames,
             clip_length=args.clip_length,
-            batch_size=args.batch_size,
+            batch_size=local_batch_size,
         )
         for case_name in train_cases
     }
-    epoch_total_steps = sum(case_steps.values())
+    global_batch_count = sum(case_steps.values())
+    if global_batch_count < world_size:
+        raise RuntimeError(
+            "The epoch has fewer clip batches than DDP ranks; increase the "
+            "frame/clip count or use fewer GPUs."
+        )
+    epoch_total_steps = global_batch_count // world_size
     if args.max_steps_per_epoch is not None:
         epoch_total_steps = min(epoch_total_steps, args.max_steps_per_epoch)
-    if not val_cases:
+    full_epoch = (
+        args.max_steps_per_epoch is None
+        or args.max_steps_per_epoch >= global_batch_count // world_size
+    )
+    global_batch_limit = (
+        global_batch_count if full_epoch else epoch_total_steps * world_size
+    )
+    dropped_global_batches: set[int] = set()
+    if not val_cases and is_main_process:
         print("No validation cases supplied; early stopping is disabled.")
 
     def make_checkpoint(
@@ -565,12 +905,18 @@ def main(argv: list[str] | None = None) -> int:
     ) -> dict:
         return {
             "format": "scope_student_checkpoint_v2",
+            "model_variant": args.model_variant,
             "epoch": epoch_number,
             "epoch_complete": epoch_complete,
             "resume_state": current_resume_state,
             "run_elapsed_seconds": elapsed_seconds,
             "global_step": global_step,
             "batch_size": args.batch_size,
+            "local_batch_size": local_batch_size,
+            "world_size": world_size,
+            "num_workers": args.num_workers,
+            "decode_threads": args.decode_threads,
+            "distributed_dropped_batches": len(dropped_global_batches),
             "clip_length": args.clip_length,
             "estimated_total_steps_per_epoch": epoch_total_steps,
             "val_every_steps": args.val_every_steps,
@@ -592,6 +938,11 @@ def main(argv: list[str] | None = None) -> int:
             "early_stopping_min_delta": args.early_stopping_min_delta,
             "depth_scale": depth_scale,
             "loss_weights": loss_weights,
+            "allow_partial_flow": args.allow_partial_flow,
+            "unannotated_transition_weight": args.unannotated_transition_weight,
+            "phase_class_weight_power": args.phase_class_weight_power,
+            "phase_class_weights": phase_class_weights,
+            "split_manifest": str(args.split_manifest),
             "train_cases": train_cases,
             "val_cases": val_cases,
             "test_cases": test_cases,
@@ -678,6 +1029,11 @@ def main(argv: list[str] | None = None) -> int:
 
     session_started = time.perf_counter()
     for epoch in range(start_epoch, args.epochs):
+        dropped_global_batches = (
+            _ddp_dropped_batch_indices(global_batch_count, world_size, epoch)
+            if distributed and full_epoch
+            else set()
+        )
         continuing_partial_epoch = resume_state is not None and epoch == start_epoch
         saved_state = resume_state if continuing_partial_epoch else {}
         epoch_started = time.perf_counter()
@@ -699,250 +1055,283 @@ def main(argv: list[str] | None = None) -> int:
         window_steps = int(saved_state.get("window_steps", 0))
         window_clips = int(saved_state.get("window_clips", 0))
         window_step_seconds = float(saved_state.get("window_step_seconds", 0.0))
-        resume_case_index = int(saved_state.get("next_case_index", 0))
-        resume_batch_index = int(saved_state.get("next_batch_index", 0))
+        resume_local_steps = 0
+        resume_start_global_batch = 0
+        if continuing_partial_epoch:
+            if "loader_local_steps" in saved_state:
+                resume_local_steps = int(saved_state["loader_local_steps"])
+            else:
+                resume_start_global_batch = _legacy_resume_global_batch(
+                    saved_state,
+                    case_order=case_order,
+                    case_steps=case_steps,
+                    global_batch_limit=global_batch_limit,
+                    dropped_global_batches=dropped_global_batches,
+                    rank=rank,
+                    world_size=world_size,
+                )
         last_step_end = time.perf_counter()
+        train_dataset = CaseClipBatchDataset(
+            case_order,
+            case_steps,
+            dataset_root=args.dataset_root,
+            video_root=args.video_root,
+            size=args.size,
+            target_fps=args.target_fps,
+            resize_mode=args.resize_mode,
+            clip_length=args.clip_length,
+            batch_size=local_batch_size,
+            max_frames=args.max_frames,
+            start_sec=args.start_sec,
+            allow_partial_flow=args.allow_partial_flow,
+            decode_threads=args.decode_threads,
+            global_batch_limit=global_batch_limit,
+            dropped_global_batches=dropped_global_batches,
+            start_global_batch=resume_start_global_batch,
+            rank=rank,
+            world_size=world_size,
+        )
+        loader_options = {
+            "dataset": train_dataset,
+            "batch_size": None,
+            "num_workers": args.num_workers,
+            "pin_memory": device.type == "cuda",
+        }
+        if args.num_workers:
+            loader_options.update(
+                {
+                    "prefetch_factor": 2,
+                    "multiprocessing_context": "spawn",
+                }
+            )
+        train_loader = DataLoader(**loader_options)
+        batch_iterator = iter(train_loader)
         progress = tqdm(
             total=epoch_total_steps,
             initial=step_count,
             desc=f"Epoch {epoch + 1}/{args.epochs}",
             unit="step",
             dynamic_ncols=True,
+            disable=not is_main_process,
         )
         try:
-            for case_index, case_name in enumerate(case_order):
-                if case_index < resume_case_index:
-                    continue
-                if (
-                    args.max_steps_per_epoch is not None
-                    and step_count >= args.max_steps_per_epoch
-                ):
+            skipped_batches = 0
+            while skipped_batches < resume_local_steps:
+                try:
+                    next(batch_iterator)
+                except StopIteration as error:
+                    raise RuntimeError(
+                        "Data loader ended before the partial-epoch resume cursor."
+                    ) from error
+                skipped_batches += 1
+
+            for case_name, global_batch_index, images, targets in batch_iterator:
+                if step_count >= epoch_total_steps:
                     break
-                progress.set_description(
-                    f"Epoch {epoch + 1}/{args.epochs} [{case_name}]"
+                if is_main_process:
+                    progress.set_description(
+                        f"Epoch {epoch + 1}/{args.epochs} "
+                        f"[{case_name}:batch{global_batch_index}]"
+                    )
+                batch_clip_count = int(images.shape[0])
+                images = images.to(device=device, non_blocking=True)
+                targets = {
+                    name: value.to(device=device, non_blocking=True)
+                    for name, value in targets.items()
+                }
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast(
+                    device_type=device.type,
+                    dtype=torch.float16,
+                    enabled=amp_enabled,
+                ):
+                    predictions = train_forward(images)
+                    losses = compute_multitask_losses(
+                        predictions,
+                        targets,
+                        depth_scale=depth_scale,
+                        loss_weights=loss_weights,
+                        clip_start_has_previous=False,
+                        distributed_normalization=distributed,
+                        unannotated_transition_weight=(
+                            args.unannotated_transition_weight
+                        ),
+                        phase_class_weights=phase_class_weights,
+                    )
+                if not torch.isfinite(losses["total"]).item():
+                    raise FloatingPointError(
+                        f"Non-finite training loss at {case_name}, "
+                        f"epoch {epoch + 1}, step {global_step}."
+                    )
+                scaler.scale(losses["total"]).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(
+                    model.parameters(), max_norm=args.grad_clip
                 )
-                with CaseFrameStream(
-                    args.dataset_root,
-                    args.video_root,
-                    case_name,
-                    size=args.size,
-                    target_fps=args.target_fps,
-                    resize_mode=args.resize_mode,
-                ) as stream:
-                    for case_batch_index, clip_batch in enumerate(
-                        iter_case_clip_batches(
-                        stream,
-                        clip_length=args.clip_length,
-                        batch_size=args.batch_size,
-                        max_frames=args.max_frames,
-                        start_sec=args.start_sec,
+                scaler.step(optimizer)
+                scaler.update()
+
+                reduced_losses, global_batch_clip_count = _all_reduce_loss_window(
+                    losses,
+                    batch_clip_count,
+                    device=device,
+                    distributed=distributed,
+                )
+                for name, scalar_sum in reduced_losses.items():
+                    loss_sums[name] = loss_sums.get(name, 0.0) + scalar_sum
+                    window_loss_sums[name] = (
+                        window_loss_sums.get(name, 0.0) + scalar_sum
+                    )
+                clips_seen += global_batch_clip_count
+                step_count += 1
+                window_steps += 1
+                window_clips += global_batch_clip_count
+                global_step += 1
+                step_end = time.perf_counter()
+                step_seconds = step_end - last_step_end
+                step_time_sum += step_seconds
+                window_step_seconds += step_seconds
+                last_step_end = step_end
+                if is_main_process:
+                    progress.set_postfix(
+                        global_step=global_step,
+                        train_loss=f"{loss_sums['total'] / clips_seen:.4f}",
+                        step_s=f"{step_seconds:.2f}",
+                        lr=f"{optimizer.param_groups[0]['lr']:.2e}",
+                        refresh=False,
+                    )
+                    progress.update(1)
+
+                elapsed_seconds = run_elapsed_before + (
+                    time.perf_counter() - session_started
+                )
+                if global_step % args.log_every_steps == 0:
+                    if is_main_process:
+                        write_train_window(
+                            epoch_number=epoch + 1,
+                            epoch_step=step_count,
+                            window_loss_sums=window_loss_sums,
+                            window_steps=window_steps,
+                            window_clips=window_clips,
+                            window_step_seconds=window_step_seconds,
+                            epoch_step_seconds=step_time_sum,
+                            elapsed_seconds=elapsed_seconds,
                         )
-                    ):
-                        if (
-                            case_index == resume_case_index
-                            and case_batch_index < resume_batch_index
-                        ):
-                            continue
-                        if (
-                            args.max_steps_per_epoch is not None
-                            and step_count >= args.max_steps_per_epoch
-                        ):
-                            break
-                        images, targets = pack_clip_batch(
-                            clip_batch, device=device, image_size=args.size
+                    window_loss_sums = {}
+                    window_steps = 0
+                    window_clips = 0
+                    window_step_seconds = 0.0
+
+                if global_step % args.val_every_steps == 0:
+                    partial_state = {
+                        "case_order": case_order,
+                        "loader_local_steps": step_count,
+                        "loss_sums": loss_sums,
+                        "step_count": step_count,
+                        "clips_seen": clips_seen,
+                        "step_time_sum": step_time_sum,
+                        "epoch_elapsed_seconds": epoch_elapsed_before
+                        + (time.perf_counter() - epoch_started),
+                        "periodic_validation_seconds": periodic_validation_seconds,
+                        "window_loss_sums": window_loss_sums,
+                        "window_steps": window_steps,
+                        "window_clips": window_clips,
+                        "window_step_seconds": window_step_seconds,
+                    }
+                    if distributed:
+                        dist.barrier()
+                    if val_cases and is_main_process:
+                        periodic_frames = (
+                            None
+                            if args.periodic_val_frames == 0
+                            else args.periodic_val_frames
                         )
-                        optimizer.zero_grad(set_to_none=True)
-                        with torch.autocast(
-                            device_type=device.type,
-                            dtype=torch.float16,
-                            enabled=amp_enabled,
-                        ):
-                            predictions, _ = model.forward_clip(
-                                images,
-                                detach_every=args.clip_length,
-                            )
-                            losses = compute_multitask_losses(
-                                predictions,
-                                targets,
+                        progress.write(
+                            f"Step {global_step}: periodic validation "
+                            f"({periodic_frames or 'full'} frames/case)."
+                        )
+                        from src.evaluate import evaluate_cases
+
+                        model.eval()
+                        validation_started = time.perf_counter()
+                        try:
+                            periodic_summary = evaluate_cases(
+                                model,
+                                val_cases,
+                                dataset_root=args.dataset_root,
+                                video_root=args.video_root,
+                                device=device,
+                                size=args.size,
+                                target_fps=args.target_fps,
+                                resize_mode=args.resize_mode,
+                                clip_length=args.clip_length,
+                                max_frames=periodic_frames,
+                                start_sec=args.periodic_val_start_sec,
                                 depth_scale=depth_scale,
                                 loss_weights=loss_weights,
+                                allow_partial_flow=args.allow_partial_flow,
+                                unannotated_transition_weight=(
+                                    args.unannotated_transition_weight
+                                ),
+                                phase_class_weights=phase_class_weights,
                             )
-                        if not torch.isfinite(losses["total"]).item():
-                            raise FloatingPointError(
-                                f"Non-finite training loss at {case_name}, "
-                                f"epoch {epoch + 1}, step {global_step}."
-                            )
-                        scaler.scale(losses["total"]).backward()
-                        scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(
-                            model.parameters(), max_norm=args.grad_clip
+                        finally:
+                            model.train()
+                        periodic_seconds = time.perf_counter() - validation_started
+                        periodic_validation_seconds += periodic_seconds
+                        write_validation_row(
+                            kind="periodic",
+                            epoch_number=epoch + 1,
+                            step=global_step,
+                            summary=periodic_summary,
+                            seconds=periodic_seconds,
                         )
-                        scaler.step(optimizer)
-                        scaler.update()
-
-                        batch_clip_count = len(clip_batch)
-                        for name, value in losses.items():
-                            scalar = float(value.detach().cpu())
-                            loss_sums[name] = (
-                                loss_sums.get(name, 0.0)
-                                + scalar * batch_clip_count
-                            )
-                            window_loss_sums[name] = (
-                                window_loss_sums.get(name, 0.0)
-                                + scalar * batch_clip_count
-                            )
-                        clips_seen += batch_clip_count
-                        step_count += 1
-                        window_steps += 1
-                        window_clips += batch_clip_count
-                        global_step += 1
-                        step_end = time.perf_counter()
-                        step_seconds = step_end - last_step_end
-                        step_time_sum += step_seconds
-                        window_step_seconds += step_seconds
-                        last_step_end = step_end
+                        progress.write(
+                            f"Step {global_step}: periodic "
+                            f"val_total={periodic_summary['total']:.6f} "
+                            f"({periodic_seconds:.1f}s)."
+                        )
                         progress.set_postfix(
                             global_step=global_step,
                             train_loss=f"{loss_sums['total'] / clips_seen:.4f}",
-                            step_s=f"{step_seconds:.2f}",
+                            val_loss=f"{periodic_summary['total']:.4f}",
                             lr=f"{optimizer.param_groups[0]['lr']:.2e}",
-                            refresh=False,
                         )
-                        progress.update(1)
-
-                        elapsed_seconds = run_elapsed_before + (
-                            time.perf_counter() - session_started
-                        )
-                        if global_step % args.log_every_steps == 0:
-                            write_train_window(
+                    if distributed:
+                        dist.barrier()
+                    last_step_end = time.perf_counter()
+                    partial_state["periodic_validation_seconds"] = (
+                        periodic_validation_seconds
+                    )
+                    partial_state["epoch_elapsed_seconds"] = (
+                        epoch_elapsed_before
+                        + time.perf_counter()
+                        - epoch_started
+                    )
+                    elapsed_at_checkpoint = run_elapsed_before + (
+                        time.perf_counter() - session_started
+                    )
+                    if is_main_process:
+                        _atomic_save(
+                            make_checkpoint(
                                 epoch_number=epoch + 1,
-                                epoch_step=step_count,
-                                window_loss_sums=window_loss_sums,
-                                window_steps=window_steps,
-                                window_clips=window_clips,
-                                window_step_seconds=window_step_seconds,
-                                epoch_step_seconds=step_time_sum,
-                                elapsed_seconds=elapsed_seconds,
-                            )
-                            window_loss_sums = {}
-                            window_steps = 0
-                            window_clips = 0
-                            window_step_seconds = 0.0
-
-                        next_case_index = case_index
-                        next_batch_index = case_batch_index + 1
-                        if next_batch_index >= case_steps[case_name]:
-                            next_case_index += 1
-                            next_batch_index = 0
-
-                        if global_step % args.val_every_steps == 0:
-                            partial_state = {
-                                "case_order": case_order,
-                                "next_case_index": next_case_index,
-                                "next_batch_index": next_batch_index,
-                                "loss_sums": loss_sums,
-                                "step_count": step_count,
-                                "clips_seen": clips_seen,
-                                "step_time_sum": step_time_sum,
-                                "epoch_elapsed_seconds": epoch_elapsed_before
-                                + (time.perf_counter() - epoch_started),
-                                "periodic_validation_seconds": (
-                                    periodic_validation_seconds
-                                ),
-                                "window_loss_sums": window_loss_sums,
-                                "window_steps": window_steps,
-                                "window_clips": window_clips,
-                                "window_step_seconds": window_step_seconds,
-                            }
-                            if val_cases:
-                                periodic_frames = (
-                                    None
-                                    if args.periodic_val_frames == 0
-                                    else args.periodic_val_frames
-                                )
-                                progress.write(
-                                    f"Step {global_step}: periodic validation "
-                                    f"({periodic_frames or 'full'} frames/case)."
-                                )
-                                from src.evaluate import evaluate_cases
-
-                                model.eval()
-                                validation_started = time.perf_counter()
-                                try:
-                                    periodic_summary = evaluate_cases(
-                                        model,
-                                        val_cases,
-                                        dataset_root=args.dataset_root,
-                                        video_root=args.video_root,
-                                        device=device,
-                                        size=args.size,
-                                        target_fps=args.target_fps,
-                                        resize_mode=args.resize_mode,
-                                        clip_length=args.clip_length,
-                                        max_frames=periodic_frames,
-                                        start_sec=args.periodic_val_start_sec,
-                                        depth_scale=depth_scale,
-                                        loss_weights=loss_weights,
-                                    )
-                                finally:
-                                    model.train()
-                                periodic_seconds = (
-                                    time.perf_counter() - validation_started
-                                )
-                                periodic_validation_seconds += periodic_seconds
-                                write_validation_row(
-                                    kind="periodic",
-                                    epoch_number=epoch + 1,
-                                    step=global_step,
-                                    summary=periodic_summary,
-                                    seconds=periodic_seconds,
-                                )
-                                progress.write(
-                                    f"Step {global_step}: periodic "
-                                    f"val_total={periodic_summary['total']:.6f} "
-                                    f"({periodic_seconds:.1f}s)."
-                                )
-                                progress.set_postfix(
-                                    global_step=global_step,
-                                    train_loss=f"{loss_sums['total'] / clips_seen:.4f}",
-                                    val_loss=f"{periodic_summary['total']:.4f}",
-                                    lr=f"{optimizer.param_groups[0]['lr']:.2e}",
-                                )
-                                last_step_end = time.perf_counter()
-
-                            partial_state["periodic_validation_seconds"] = (
-                                periodic_validation_seconds
-                            )
-                            partial_state["epoch_elapsed_seconds"] = (
-                                epoch_elapsed_before
-                                + time.perf_counter()
-                                - epoch_started
-                            )
-                            elapsed_at_checkpoint = run_elapsed_before + (
-                                time.perf_counter() - session_started
-                            )
-                            _atomic_save(
-                                make_checkpoint(
-                                    epoch_number=epoch + 1,
-                                    epoch_complete=False,
-                                    current_resume_state=partial_state,
-                                    elapsed_seconds=elapsed_at_checkpoint,
-                                ),
-                                run_dir / "last.pt",
-                            )
-
-                        if (
-                            args.max_steps_per_epoch is not None
-                            and step_count >= args.max_steps_per_epoch
-                        ):
-                            break
-                    if (
-                        args.max_steps_per_epoch is not None
-                        and step_count >= args.max_steps_per_epoch
-                    ):
-                        break
+                                epoch_complete=False,
+                                current_resume_state=partial_state,
+                                elapsed_seconds=elapsed_at_checkpoint,
+                            ),
+                            run_dir / "last.pt",
+                        )
+                    if distributed:
+                        dist.barrier()
         finally:
+            if args.num_workers and hasattr(batch_iterator, "_shutdown_workers"):
+                batch_iterator._shutdown_workers()
             progress.close()
+        if step_count != epoch_total_steps:
+            raise RuntimeError(
+                f"Received {step_count} training update(s), expected "
+                f"{epoch_total_steps}; inspect the case-batch sampler."
+            )
 
         if step_count == 0:
             raise RuntimeError("No training clips were processed.")
@@ -950,16 +1339,17 @@ def main(argv: list[str] | None = None) -> int:
             elapsed_seconds = run_elapsed_before + (
                 time.perf_counter() - session_started
             )
-            write_train_window(
-                epoch_number=epoch + 1,
-                epoch_step=step_count,
-                window_loss_sums=window_loss_sums,
-                window_steps=window_steps,
-                window_clips=window_clips,
-                window_step_seconds=window_step_seconds,
-                epoch_step_seconds=step_time_sum,
-                elapsed_seconds=elapsed_seconds,
-            )
+            if is_main_process:
+                write_train_window(
+                    epoch_number=epoch + 1,
+                    epoch_step=step_count,
+                    window_loss_sums=window_loss_sums,
+                    window_steps=window_steps,
+                    window_clips=window_clips,
+                    window_step_seconds=window_step_seconds,
+                    epoch_step_seconds=step_time_sum,
+                    elapsed_seconds=elapsed_seconds,
+                )
             window_loss_sums = {}
             window_steps = 0
             window_clips = 0
@@ -971,7 +1361,9 @@ def main(argv: list[str] | None = None) -> int:
         }
         val_summary = {}
         full_validation_seconds = 0.0
-        if val_cases:
+        if distributed:
+            dist.barrier()
+        if val_cases and is_main_process:
             from src.evaluate import evaluate_cases
 
             model.eval()
@@ -992,16 +1384,23 @@ def main(argv: list[str] | None = None) -> int:
                     start_sec=args.start_sec,
                     depth_scale=depth_scale,
                     loss_weights=loss_weights,
+                    allow_partial_flow=args.allow_partial_flow,
+                    unannotated_transition_weight=(
+                        args.unannotated_transition_weight
+                    ),
+                    phase_class_weights=phase_class_weights,
                 )
             finally:
                 full_validation_seconds = (
                     time.perf_counter() - validation_started
                 )
                 model.train()
+        if distributed:
+            dist.barrier()
 
         improved = False
         should_stop = False
-        if val_cases:
+        if val_cases and is_main_process:
             val_loss = float(val_summary.get("total", float("inf")))
             if not np.isfinite(val_loss):
                 raise FloatingPointError(
@@ -1021,7 +1420,24 @@ def main(argv: list[str] | None = None) -> int:
                 epochs_without_improvement >= args.early_stopping_patience
             )
 
-        if val_cases:
+        if distributed and val_cases:
+            control = torch.tensor(
+                [
+                    best_val_loss,
+                    float(epochs_without_improvement),
+                    float(improved),
+                    float(should_stop),
+                ],
+                dtype=torch.float64,
+                device=device,
+            )
+            dist.broadcast(control, src=0)
+            best_val_loss = float(control[0].item())
+            epochs_without_improvement = int(control[1].item())
+            improved = bool(control[2].item())
+            should_stop = bool(control[3].item())
+
+        if val_cases and is_main_process:
             write_validation_row(
                 kind="full",
                 epoch_number=epoch + 1,
@@ -1048,6 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
             "global_step": global_step,
             "train_steps": step_count,
             "estimated_steps_this_epoch": epoch_total_steps,
+            "distributed_dropped_batches": len(dropped_global_batches),
             "batch_size": args.batch_size,
             "train_clips": clips_seen,
             "depth_scale": depth_scale,
@@ -1076,28 +1493,41 @@ def main(argv: list[str] | None = None) -> int:
         final_elapsed_seconds = run_elapsed_before + (
             time.perf_counter() - session_started
         )
-        checkpoint = make_checkpoint(
-            epoch_number=epoch + 1,
-            epoch_complete=True,
-            current_resume_state=None,
-            elapsed_seconds=final_elapsed_seconds,
-        )
-        _atomic_save(checkpoint, run_dir / "last.pt")
-        if improved:
-            _atomic_save(checkpoint, run_dir / "best.pt")
-        with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as log:
-            log.write(json.dumps(record, sort_keys=True) + "\n")
-        print(json.dumps(record, sort_keys=True))
-        if should_stop:
+        if is_main_process:
+            checkpoint = make_checkpoint(
+                epoch_number=epoch + 1,
+                epoch_complete=True,
+                current_resume_state=None,
+                elapsed_seconds=final_elapsed_seconds,
+            )
+            _atomic_save(checkpoint, run_dir / "last.pt")
+            if improved:
+                _atomic_save(checkpoint, run_dir / "best.pt")
+            with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(record, sort_keys=True) + "\n")
+            print(json.dumps(record, sort_keys=True))
+        if distributed:
+            dist.barrier()
+        if should_stop and is_main_process:
             print(
                 "Early stopping after "
                 f"{epochs_without_improvement} validation checks without "
                 f"improvement; best val_total={best_val_loss:.6f}."
             )
+        if distributed:
+            stop_tensor = torch.tensor(
+                [float(should_stop)], dtype=torch.float32, device=device
+            )
+            dist.broadcast(stop_tensor, src=0)
+            should_stop = bool(stop_tensor.item())
+        if should_stop:
             break
         resume_state = None
 
-    print(f"Training finished. Checkpoints and metrics: {run_dir}")
+    if is_main_process:
+        print(f"Training finished. Checkpoints and metrics: {run_dir}")
+    if distributed:
+        dist.destroy_process_group()
     return 0
 
 

@@ -245,12 +245,16 @@ class CaseFrameStream:
         target_fps: int = 30,
         resize_mode: str = "stretch",
         decode_threads: int = 4,
+        allow_partial_flow: bool = False,
     ) -> None:
         self.dataset_root = Path(dataset_root)
         self.video_root = Path(video_root)
         self.case_name = case_name
         validate_case_selection(
-            self.dataset_root, [case_name], operation="data stream"
+            self.dataset_root,
+            [case_name],
+            operation="data stream",
+            allow_partial_flow=allow_partial_flow,
         )
         self.case_dir = self.dataset_root / case_name
         self.video_path = self.video_root / f"{case_name}.mp4"
@@ -258,6 +262,7 @@ class CaseFrameStream:
         self.target_fps = target_fps
         self.resize_mode = resize_mode
         self.decode_threads = decode_threads
+        self.allow_partial_flow = bool(allow_partial_flow)
         if size <= 0 or target_fps <= 0 or decode_threads <= 0:
             raise ValueError("size, target_fps, and decode_threads must be positive.")
         if not (self.case_dir / "images").is_dir():
@@ -371,19 +376,21 @@ class CaseFrameStream:
             if self.flow_reader is not None and sample.target_index > 0:
                 flow_record = self.flow_reader.get(sample.target_index)
                 if flow_record is None:
-                    raise KeyError(
-                        f"Missing flow target for {self.case_name} target frame "
-                        f"{sample.target_index}."
+                    if not self.allow_partial_flow:
+                        raise KeyError(
+                            f"Missing flow target for {self.case_name} target frame "
+                            f"{sample.target_index}."
+                        )
+                else:
+                    flow_target = np.asarray(
+                        flow_record["backward_flow"], dtype=np.float32
                     )
-                flow_target = np.asarray(
-                    flow_record["backward_flow"], dtype=np.float32
-                )
-                flow_visibility = np.asarray(
-                    flow_record["visibility"], dtype=np.float32
-                )
-                flow_confidence = np.asarray(
-                    flow_record["confidence"], dtype=np.float32
-                ) / 255.0
+                    flow_visibility = np.asarray(
+                        flow_record["visibility"], dtype=np.float32
+                    )
+                    flow_confidence = np.asarray(
+                        flow_record["confidence"], dtype=np.float32
+                    ) / 255.0
 
             phase_id, phase_annotated = self._phase_at_source_frame(
                 sample.source_index

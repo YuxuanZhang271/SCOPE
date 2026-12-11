@@ -9,7 +9,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ..model.decoders import (
+from .decoders import (
     DepthUncertaintyHead,
     PhaseRecognitionHead,
     SemanticSegmentationHead,

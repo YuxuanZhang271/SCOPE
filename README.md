@@ -35,6 +35,9 @@ fusion, point-cloud generation, or 3D/4D reconstruction.
 - `src/model/network.py`: streaming and clip-level model composition.
 - `src/model/losses.py`: weighted semantic, masked regression, and warped
   temporal losses.
+- `src/model_simplified/`: experimental sibling model with P3-only temporal
+  fusion, no semantic-depth gated exchange, compact state without `previous_p4`,
+  and smoothly bounded task uncertainty.
 - `src/data.py` and `src/engine.py`: source-frame-aligned streaming targets,
   clip packing, shared objectives, and checkpoint utilities.
 
@@ -107,12 +110,13 @@ The current label loader weights every present polygon file equally; manual
 versus SAM-2 pseudo-label provenance still needs to be audited before
 interpreting semseg validation as human-ground-truth performance.
 
-`Gastro28_scope/case_exclusions.json` records cases excluded from multimodal
-training and evaluation. The 50 FPS cases with incomplete 30 Hz flow PGT are
-listed there; their existing images, labels, masks, and other targets are
-preserved. Training/evaluation and direct `CaseFrameStream` use reject an
-explicitly selected excluded case. Preprocessing commands remain able to access
-those files so the missing flow targets can be regenerated later.
+`Gastro28_scope/case_exclusions.json` records cases whose 30 Hz flow PGT is
+incomplete. Their images, labels, masks, depth, and phase targets remain
+available. The default `CaseFrameStream` is strict; training/evaluation can
+explicitly enable partial-flow mode, in which a missing flow pair is masked
+from both flow and visibility losses while other available task targets remain
+usable. Missing flow is never interpreted as zero motion. Existing flow files
+remain unchanged and can be completed later by preprocessing.
 
 The source videos include 30 FPS 3840×2160 and 50 FPS 1920×1080 footage.
 The stored JPGs in `images/` are sampled at 1 Hz; semseg masks exist only for a
@@ -189,45 +193,72 @@ The scripts share one native-rate data stream: flow is supervised at 30 Hz;
 semseg and depth are applied where their 1 Hz/sparse targets align; phase IDs
 are mapped from inclusive source-frame intervals. Phase 0 transition gaps are
 included in phase loss. The student uses 28 semantic outputs and 8 phase
-outputs. The default S01–S08 pilot split is case-wise: train S01/S02/S03/S04/
-S06/S08, validate S07, and hold out S05. Check per-class support before treating
-this small split as a performance estimate.
+outputs. The canonical case-wise split is
+`splits/gastro28_case_split_v1.json` (20 train / 4 validation / 4 test), with
+matching plain-text case lists. All 28 available case folders are assigned
+once, with no frame-level leakage; `S32.mp4` has no dataset case folder.
+Semantic ID 21 occurs only in training case S04, so it has no independent
+held-out case support. Semantic ID 27 is represented by S20/S21/S30 across
+train/validation/test, but their flow PGT is partial; flow metrics use only
+available pairs.
 
-`--epochs` is a maximum (default 100), not a promise to run all 100. With a
-training stops after three consecutive **full validation** checks without an
+`--epochs` is a maximum (default 100), not a promise to run all 100. Training
+stops after three consecutive **full validation** checks without an
 improvement in validation total loss by default. Configure this with
 `--early-stopping-patience` and `--early-stopping-min-delta`.
 
-`--batch-size` is the number of independent clips per optimizer step (default
-4); each clip has `--clip-length` frames. The progress bar reports epoch/global
-steps, running training loss, step time, learning rate, and ETA. A capped
-validation pass (512 frames per validation case by default) and `last.pt`
+`--batch-size` is the global number of independent clips per optimizer step
+(default 4); under two-GPU DDP that is 2 clips per GPU. Each clip has
+`--clip-length` frames. The default training architecture is
+`src/model_simplified`; select `--model-variant original` for the previous
+baseline. Checkpoints record the model variant. DDP shards clip batches across
+ranks and writes logs/checkpoints from rank 0. To preserve the streaming
+sampler, each rank currently decodes the case stream and computes only its
+assigned batches; profile the data path before assuming linear speed-up. The
+progress bar reports
+epoch/global steps, running training loss, step time, learning rate, and ETA.
+CPU input loading uses `--num-workers` DataLoader processes per rank (default
+2; use `0` for synchronous loading) and `--decode-threads` FFmpeg threads per
+worker (default 2). With two DDP ranks, those defaults create four loader
+workers; tune both settings to available CPU and memory.
+A small flow-confidence-masked temporal consistency objective is enabled by
+default for semantics, relative depth, and stable phase labels; tune it with
+`--temporal-semseg-weight`, `--temporal-depth-weight`, and
+`--temporal-phase-weight`. Gap-assigned phase-0 frames use the configurable
+`--unannotated-transition-weight` (default 0.25). Phase CE also uses capped
+inverse-frequency weights estimated from training-case phase targets; the
+weights are stored in the checkpoint and tuned with
+`--phase-class-weight-power`. A capped validation pass
+(512 frames per validation case by default) and `last.pt`
 checkpoint update occur every 500 optimizer steps. Full validation runs at each
 epoch end and controls `best.pt` and early stopping. Change these intervals with
 `--val-every-steps`, `--log-every-steps`, and `--periodic-val-frames` (set the
 last to 0 for full-case periodic validation).
 
 `train_metrics.csv` records rolling training losses every 100 optimizer steps;
-`val_metrics.csv` records periodic and full validation results. `metrics.jsonl`
+`val_metrics.csv` records periodic and full validation results, including the
+number of clips with supervision per task and flow-pair coverage. Per-task
+validation losses average only clips with that task's targets. `metrics.jsonl`
 continues to contain epoch summaries and timing. `--max-frames` caps the
 training and full-validation windows per case; omit it to use full videos.
 The default run directory is `./checkpoints/`; `--run-name` optionally selects
 a subdirectory within it.
 
 ```bash
-conda run --no-capture-output -n scope python -u -m src.train \
-  --device cuda:0 --start-sec 0 --max-frames 128 \
-  --epochs 2 --run-dir ./checkpoints/pilot
+conda run --no-capture-output -n scope torchrun \
+  --standalone --nproc_per_node=2 -m src.train \
+  --device cuda:0 --batch-size 4 --clip-length 16 --epochs 2 \
+  --run-dir ./checkpoints/simplified_ddp_v1
 ```
 ```
 conda run -n scope python -m src.evaluate \
-  --checkpoint ./checkpoints/pilot/last.pt --cases S05 \
+  --checkpoint ./checkpoints/simplified_ddp_v1/last.pt --cases S05 \
   --device cuda:0 --start-sec 0 --max-frames 128 \
-  --output-json ./checkpoints/pilot/test_S05.json
+  --output-json ./checkpoints/simplified_ddp_v1/test_S05.json
 ```
 ```
 conda run -n scope python -m src.infer \
-  --input-video /home/yuxuanzhang/Workspace/Datasets/002_S8a_videos/S05.mp4 --checkpoint ./checkpoints/pilot/last.pt \
+  --input-video /home/yuxuanzhang/Workspace/Datasets/002_S8a_videos/S05.mp4 --checkpoint ./checkpoints/simplified_ddp_v1/last.pt \
   --output /home/yuxuanzhang/Workspace/Datasets/Gastro28_scope/S05/inference/student_v1.h5 \
   --device cuda:0 --start-sec 0 --max-frames 128
 ```
@@ -237,7 +268,9 @@ process a full case. `--start-sec` chooses a time window (the decoder currently
 streams from the beginning to reach that window). Checkpoints/logs use
 `--run-dir`; generated supervision and inference predictions stay under
 `Gastro28_scope`. The depth scale is estimated from training cases and remains
-dimensionless, not a metric-depth calibration.
+dimensionless, not a metric-depth calibration. The trainer masks flow targets
+at clip starts without prior state. The simplified model smoothly bounds its
+learned log variance to stabilize uncertainty-weighted losses.
 
 Run the test suite with:
 

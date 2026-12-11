@@ -1,0 +1,52 @@
+{
+  "format": "scope_case_split_v1",
+  "split_unit": "case",
+  "selection_method": "case-level semantic/phase support stratification",
+  "target_case_counts": {
+    "train": 20,
+    "validation": 4,
+    "test": 4
+  },
+  "train": [
+    "S01",
+    "S02",
+    "S03",
+    "S04",
+    "S06",
+    "S08",
+    "S09",
+    "S10",
+    "S14",
+    "S15",
+    "S16",
+    "S17",
+    "S18",
+    "S19",
+    "S20",
+    "S23",
+    "S27",
+    "S28",
+    "S31",
+    "S33"
+  ],
+  "validation": [
+    "S07",
+    "S11",
+    "S21",
+    "S29"
+  ],
+  "test": [
+    "S05",
+    "S12",
+    "S22",
+    "S30"
+  ],
+  "notes": [
+    "All 28 available case folders are assigned exactly once; S32 has no dataset case folder.",
+    "The split preserves S05 as a held-out test case and S07 as a validation case from the pilot split.",
+    "Semantic IDs 1-27 and phase IDs 1-7 are represented in training. Semantic ID 21 occurs only in S04, so it has no independent held-out case support.",
+    "Validation has no case support for semantic IDs 19, 20, and 21; test has no case support for IDs 21 and 22.",
+    "Semantic ID 27 occurs in S20, S21, and S30, assigned to train, validation, and test respectively.",
+    "Cases with incomplete flow PGT remain in the split for semantic, depth, and phase supervision. Missing flow pairs must be masked, not treated as zero flow."
+  ]
+}

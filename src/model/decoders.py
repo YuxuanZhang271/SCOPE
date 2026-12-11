@@ -11,6 +11,8 @@ from torch.nn import functional as F
 from .encoder import ConvBNAct
 from ..phase_labels import NUM_PHASES
 
+LOG_VARIANCE_LIMIT = 3.0
+
 
 class PyramidDecoder(nn.Module):
     """Fuse available feature-pyramid levels and predict dense output maps."""
@@ -73,9 +75,13 @@ class SemanticSegmentationHead(nn.Module):
         self, features: Mapping[str, Tensor], output_size: Tuple[int, int]
     ) -> Dict[str, Tensor]:
         raw = self.decoder(features, output_size)
+        raw_log_variance = raw[:, self.num_classes :]
+        log_variance = LOG_VARIANCE_LIMIT * torch.tanh(
+            raw_log_variance / LOG_VARIANCE_LIMIT
+        )
         return {
             "logits": raw[:, : self.num_classes],
-            "log_variance": raw[:, self.num_classes :].clamp(-8.0, 8.0),
+            "log_variance": log_variance,
         }
 
 
@@ -91,9 +97,13 @@ class DepthUncertaintyHead(nn.Module):
         self, features: Mapping[str, Tensor], output_size: Tuple[int, int]
     ) -> Dict[str, Tensor]:
         raw = self.decoder(features, output_size)
+        raw_log_variance = raw[:, 1:2]
+        log_variance = LOG_VARIANCE_LIMIT * torch.tanh(
+            raw_log_variance / LOG_VARIANCE_LIMIT
+        )
         return {
             "depth": F.softplus(raw[:, :1]) + self.minimum_depth,
-            "log_variance": raw[:, 1:2].clamp(-8.0, 8.0),
+            "log_variance": log_variance,
         }
 
 

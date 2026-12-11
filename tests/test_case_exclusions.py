@@ -48,6 +48,17 @@ class DatasetCaseExclusionTests(unittest.TestCase):
                     root, ["S01", "S09"], operation="training split"
                 )
 
+    def test_partial_flow_mode_allows_other_task_supervision(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_exclusion_manifest(root)
+            validate_case_selection(
+                root,
+                ["S09"],
+                operation="training split",
+                allow_partial_flow=True,
+            )
+
     def test_case_frame_stream_rejects_excluded_case_before_opening_inputs(
         self,
     ) -> None:
@@ -77,6 +88,7 @@ class DatasetCaseExclusionTests(unittest.TestCase):
                         "",
                         "--test-cases",
                         "",
+                        "--no-allow-partial-flow",
                     ]
                 )
 

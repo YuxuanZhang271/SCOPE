@@ -124,6 +124,7 @@ def run_inference(args: argparse.Namespace) -> int:
         "input_scale": "float32 [0,1]",
         "num_classes": config.num_classes,
         "num_phases": config.num_phases,
+        "model_variant": checkpoint.get("model_variant", "original"),
         "semantic_names": checkpoint.get("semantic_names", []),
         "phase_names": checkpoint.get("phase_names", []),
         "depth_scale": checkpoint.get("depth_scale"),

@@ -83,10 +83,18 @@ def evaluate_cases(
     start_sec: float = 0.0,
     depth_scale: float,
     loss_weights: dict[str, float] | None = None,
+    allow_partial_flow: bool = False,
+    unannotated_transition_weight: float = 1.0,
+    phase_class_weights: Sequence[float] | None = None,
 ) -> dict:
     if not cases:
         raise ValueError("At least one evaluation case is required.")
-    validate_case_selection(dataset_root, cases, operation="evaluation")
+    validate_case_selection(
+        dataset_root,
+        cases,
+        operation="evaluation",
+        allow_partial_flow=allow_partial_flow,
+    )
     if depth_scale <= 0:
         raise ValueError("depth_scale must be positive.")
     weights = dict(DEFAULT_LOSS_WEIGHTS)
@@ -96,13 +104,16 @@ def evaluate_cases(
     num_classes = model.config.num_classes
     num_phases = model.config.num_phases
     case_results = {}
-    all_losses: list[dict[str, float]] = []
+    case_task_loss_means: list[dict[str, float]] = []
+    task_support_clips = {name: 0 for name in weights}
     total_semseg_confusion = np.zeros((num_classes, num_classes), dtype=np.int64)
     total_phase_confusion = np.zeros((num_phases, num_phases), dtype=np.int64)
     depth_abs_log_sum = 0.0
     depth_pixel_count = 0.0
     flow_epe_sum = 0.0
     flow_weight_sum = 0.0
+    flow_pairs_with_targets = 0
+    flow_pairs_expected = 0
     visibility_correct = 0
     visibility_count = 0
     total_frames = 0
@@ -111,7 +122,8 @@ def evaluate_cases(
     model.eval()
     with torch.inference_mode():
         for case_name in cases:
-            case_losses: list[dict[str, float]] = []
+            case_losses = {name: [] for name in weights}
+            case_task_support = {name: 0 for name in weights}
             semseg_confusion = np.zeros(
                 (num_classes, num_classes), dtype=np.int64
             )
@@ -119,6 +131,10 @@ def evaluate_cases(
                 (num_phases, num_phases), dtype=np.int64
             )
             case_frame_count = 0
+            case_flow_epe_sum = 0.0
+            case_flow_weight_sum = 0.0
+            case_flow_pairs_with_targets = 0
+            case_flow_pairs_expected = 0
             with CaseFrameStream(
                 dataset_root,
                 video_root,
@@ -126,6 +142,7 @@ def evaluate_cases(
                 size=size,
                 target_fps=target_fps,
                 resize_mode=resize_mode,
+                allow_partial_flow=allow_partial_flow,
             ) as stream:
                 state = None
                 for clip in _iter_clips(
@@ -137,6 +154,12 @@ def evaluate_cases(
                     images, targets = pack_clip(
                         clip, device=device, image_size=size
                     )
+                    clip_start_has_previous = (
+                        state is not None and state.previous_p3 is not None
+                    )
+                    pair_valid = targets["flow_pair_valid"].clone()
+                    if pair_valid.numel() and not clip_start_has_previous:
+                        pair_valid[0] = 0.0
                     predictions, state = model.forward_clip(
                         images, state=state, detach_every=clip_length
                     )
@@ -145,13 +168,40 @@ def evaluate_cases(
                         targets,
                         depth_scale=depth_scale,
                         loss_weights=weights,
+                        clip_start_has_previous=clip_start_has_previous,
+                        unannotated_transition_weight=unannotated_transition_weight,
+                        phase_class_weights=phase_class_weights,
                     )
-                    case_losses.append(
-                        {
-                            key: float(value.detach().cpu())
-                            for key, value in losses.items()
-                        }
+                    phase_target_for_support = targets["phase_id"]
+                    stable_phase_pairs = (
+                        (phase_target_for_support[1:] == phase_target_for_support[:-1])
+                        & (phase_target_for_support[1:] != 255)
                     )
+                    temporal_pair_weights = (
+                        targets["flow_visibility"]
+                        * targets["flow_confidence"]
+                        * pair_valid.view(-1, 1, 1, 1)
+                    )
+                    active_tasks = {
+                        "semseg": bool(targets["semseg_weight"].sum() > 0),
+                        "depth": bool(targets["depth_valid"].sum() > 0),
+                        "flow": bool(temporal_pair_weights.sum() > 0),
+                        "visibility": bool(pair_valid.sum() > 0),
+                        "phase": bool((phase_target_for_support != 255).any()),
+                        "temporal_semseg": bool(
+                            temporal_pair_weights[1:].sum() > 0
+                        ),
+                        "temporal_depth": bool(
+                            temporal_pair_weights[1:].sum() > 0
+                        ),
+                        "temporal_phase": bool(stable_phase_pairs.any()),
+                    }
+                    for task_name, is_active in active_tasks.items():
+                        if is_active:
+                            case_losses[task_name].append(
+                                float(losses[task_name].detach().cpu())
+                            )
+                            case_task_support[task_name] += 1
 
                     sem_logits = predictions["semseg_logits"].squeeze(0)
                     sem_prediction = sem_logits.argmax(dim=1).cpu().numpy()
@@ -186,26 +236,39 @@ def evaluate_cases(
                     flow_prediction = (
                         predictions["flow_backward_pixels_lowres"].squeeze(0)
                     )
+                    flow_pairs_with_targets += int(pair_valid.sum().cpu())
+                    case_flow_pairs_with_targets += int(pair_valid.sum().cpu())
+                    expected_pairs = max(
+                        len(clip) - int(not clip_start_has_previous), 0
+                    )
+                    flow_pairs_expected += expected_pairs
+                    case_flow_pairs_expected += expected_pairs
                     flow_error = torch.linalg.vector_norm(
                         flow_prediction - targets["flow"], dim=1, keepdim=True
                     )
                     flow_weights = (
                         targets["flow_visibility"] * targets["flow_confidence"]
                     )
-                    flow_epe_sum += float((flow_error * flow_weights).sum().cpu())
-                    flow_weight_sum += float(flow_weights.sum().cpu())
+                    flow_weights = flow_weights * pair_valid.view(-1, 1, 1, 1)
+                    weighted_epe_sum = float((flow_error * flow_weights).sum().cpu())
+                    weighted_count = float(flow_weights.sum().cpu())
+                    flow_epe_sum += weighted_epe_sum
+                    flow_weight_sum += weighted_count
+                    case_flow_epe_sum += weighted_epe_sum
+                    case_flow_weight_sum += weighted_count
 
-                    pair_valid = targets["flow_pair_valid"].view(-1, 1, 1, 1) > 0
+                    pair_valid_mask = pair_valid.view(-1, 1, 1, 1) > 0
                     visibility_prediction = (
                         predictions["flow_visibility_logits"].squeeze(0) > 0
                     )
                     visibility_target = targets["flow_visibility"] > 0.5
                     visible_correct = (
-                        (visibility_prediction == visibility_target) & pair_valid
+                        (visibility_prediction == visibility_target)
+                        & pair_valid_mask
                     )
                     visibility_correct += int(visible_correct.sum().cpu())
                     visibility_count += int(
-                        pair_valid.expand_as(visibility_target).sum().cpu()
+                        pair_valid_mask.expand_as(visibility_target).sum().cpu()
                     )
 
                     total_frames += len(clip)
@@ -214,12 +277,21 @@ def evaluate_cases(
                         targets["phase_annotated"].sum().cpu()
                     )
 
-            if not case_losses:
+            if case_frame_count == 0:
                 raise RuntimeError(f"No evaluation clips were processed for {case_name}.")
             case_loss_means = {
-                key: float(np.mean([row[key] for row in case_losses]))
-                for key in case_losses[0]
+                name: (
+                    float(np.mean(values)) if values else float("nan")
+                )
+                for name, values in case_losses.items()
             }
+            case_loss_means["total"] = float(
+                sum(
+                    weights[name] * case_loss_means[name]
+                    for name in weights
+                    if np.isfinite(case_loss_means[name])
+                )
+            )
             sem_iou, sem_accuracy, sem_f1 = _confusion_scores(
                 semseg_confusion, exclude_background=True
             )
@@ -235,8 +307,24 @@ def evaluate_cases(
                 "phase_miou": phase_iou,
                 "phase_accuracy": phase_accuracy,
                 "phase_macro_f1": phase_f1,
+                "flow_epe_px": (
+                    case_flow_epe_sum / case_flow_weight_sum
+                    if case_flow_weight_sum else float("nan")
+                ),
+                "flow_pairs_with_targets": case_flow_pairs_with_targets,
+                "flow_pairs_expected": case_flow_pairs_expected,
+                "flow_pair_coverage": (
+                    case_flow_pairs_with_targets / case_flow_pairs_expected
+                    if case_flow_pairs_expected else float("nan")
+                ),
+                **{
+                    f"{name}_supervised_clips": count
+                    for name, count in case_task_support.items()
+                },
             }
-            all_losses.extend(case_losses)
+            case_task_loss_means.append(case_loss_means)
+            for name, count in case_task_support.items():
+                task_support_clips[name] += count
             total_semseg_confusion += semseg_confusion
             total_phase_confusion += phase_confusion
 
@@ -247,9 +335,28 @@ def evaluate_cases(
         total_phase_confusion
     )
     mean_losses = {
-        key: float(np.mean([row[key] for row in all_losses]))
-        for key in all_losses[0]
+        name: (
+            float(
+                np.mean(
+                    [
+                        row[name]
+                        for row in case_task_loss_means
+                        if np.isfinite(row[name])
+                    ]
+                )
+            )
+            if any(np.isfinite(row[name]) for row in case_task_loss_means)
+            else float("nan")
+        )
+        for name in weights
     }
+    mean_losses["total"] = float(
+        sum(
+            weights[name] * mean_losses[name]
+            for name in weights
+            if np.isfinite(mean_losses[name])
+        )
+    )
     return {
         **mean_losses,
         "semseg_miou_fg": sem_iou,
@@ -265,6 +372,16 @@ def evaluate_cases(
         "flow_epe_px": (
             flow_epe_sum / flow_weight_sum if flow_weight_sum else float("nan")
         ),
+        "flow_pairs_with_targets": flow_pairs_with_targets,
+        "flow_pairs_expected": flow_pairs_expected,
+        "flow_pair_coverage": (
+            flow_pairs_with_targets / flow_pairs_expected
+            if flow_pairs_expected else float("nan")
+        ),
+        **{
+            f"{name}_supervised_clips": count
+            for name, count in task_support_clips.items()
+        },
         "visibility_accuracy": (
             visibility_correct / visibility_count
             if visibility_count else float("nan")
@@ -315,6 +432,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clip-length", type=int, default=8)
     parser.add_argument("--max-frames", type=int, default=None)
     parser.add_argument("--start-sec", type=float, default=0.0)
+    parser.add_argument(
+        "--allow-partial-flow",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use cases with incomplete flow PGT for other available tasks.",
+    )
     parser.add_argument("--output-json", type=Path, default=None)
     return parser
 
@@ -356,7 +479,17 @@ def main(argv: list[str] | None = None) -> int:
         start_sec=args.start_sec,
         depth_scale=float(checkpoint["depth_scale"]),
         loss_weights=checkpoint.get("loss_weights"),
+        allow_partial_flow=(
+            bool(checkpoint.get("allow_partial_flow", False))
+            if args.allow_partial_flow is None
+            else args.allow_partial_flow
+        ),
+        unannotated_transition_weight=float(
+            checkpoint.get("unannotated_transition_weight", 1.0)
+        ),
+        phase_class_weights=checkpoint.get("phase_class_weights"),
     )
+    result["model_variant"] = checkpoint.get("model_variant", "original")
     rendered = json.dumps(result, indent=2, allow_nan=True)
     print(rendered)
     if args.output_json is not None:
